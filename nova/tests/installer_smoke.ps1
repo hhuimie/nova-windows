@@ -26,7 +26,7 @@ $Installer = (Resolve-Path -LiteralPath $Installer).Path
 $BuildSources = (Resolve-Path -LiteralPath $BuildSources).Path
 $Checker = (Resolve-Path -LiteralPath $Checker).Path
 $installBase = Join-Path (Resolve-Path $env:RUNNER_TEMP).Path 'Nova Installer Acceptance'
-$installedRoot = Join-Path $installBase 'nova-1.0.5.6-custom'
+$installedRoot = Join-Path $installBase 'nova-1.0.5.7-custom'
 $stagedData = Join-Path $repo 'output/nova-data'
 $logs = Join-Path $root 'logs'
 New-Item -ItemType Directory -Force $logs | Out-Null
@@ -100,7 +100,7 @@ try {
     } finally { $registry.Dispose() }
     if (@(Get-Process -Name NovaServer -ErrorAction SilentlyContinue).Count -ne 0) { throw 'NovaServer is already running; runner is not fresh.' }
     $sources = Get-Content -LiteralPath $BuildSources -Raw | ConvertFrom-Json
-    if ($sources.version -cne '1.0.5.6-custom') { throw 'Unexpected build version.' }
+    if ($sources.version -cne '1.0.5.7-custom') { throw 'Unexpected build version.' }
     Assert-Hash $Installer $sources.installer.sha256
     $receipt['installer_sha256'] = Get-Digest $Installer
     $receipt['build_sources_sha256'] = Get-Digest $BuildSources

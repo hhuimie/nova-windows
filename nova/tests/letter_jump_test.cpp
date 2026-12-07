@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <initializer_list>
 #include <utility>
 
 struct FakeRime {
@@ -50,8 +51,9 @@ static int failures = 0, checks = 0;
 static bool jump(FakeRime& r,
                  int letter,
                  unsigned mask = 4,
-                 unsigned modifier = 4) {
-  return nova::HandleLetterJump(&r, 1, letter, mask, modifier);
+                 unsigned modifier = 4,
+                 unsigned mode = 0) {
+  return nova::HandleLetterJump(&r, 1, letter, mask, modifier, mode);
 }
 static FakeRime quanpin() {
   FakeRime r;
@@ -63,15 +65,15 @@ static FakeRime quanpin() {
 int main() {
   {
     FakeRime r;
-    EXPECT(jump(r, 'n') && r.props["nova_cursor"] == "5");
+    EXPECT(jump(r, 'n') && r.props["nova_cursor"] == "1");
     EXPECT(r.refreshes == 1 && r.last_key == 0xffd1 && r.last_mask == 0);
     EXPECT(r.input == "nihknimf" && r.props["nova_pins"] == "chosen");
     EXPECT(r.props["nova_alt_page"].empty() &&
            r.props["nova_qp_caret"].empty());
-    EXPECT(jump(r, 'n') && r.props["nova_cursor"] == "1");
     EXPECT(jump(r, 'n') && r.props["nova_cursor"] == "5");
+    EXPECT(jump(r, 'n') && r.props["nova_cursor"] == "1");
     EXPECT(jump(r, 'f') && r.props["nova_cursor"] == "8");
-    EXPECT(jump(r, 'N') && r.props["nova_cursor"] == "5");
+    EXPECT(jump(r, 'N') && r.props["nova_cursor"] == "1");
   }
   {
     FakeRime r;
@@ -110,7 +112,7 @@ int main() {
   }
   {
     auto r = quanpin();
-    EXPECT(jump(r, 'i') && r.clicked == "4");
+    EXPECT(jump(r, 'i') && r.clicked == "2");
     EXPECT(r.props["nova_qp_click"].empty());
     r.props["nova_cursor"] = "4";
     r.props["nova_qp_caret"] = "4:4";
@@ -120,7 +122,7 @@ int main() {
     EXPECT(jump(r, 'n') &&
            r.clicked == "3");  // Repeated raw letters sharing a code span.
     r.props["nova_qp_caret"] = "4:4";  // Stale after another cursor action.
-    EXPECT(jump(r, 'n') && r.clicked == "3");
+    EXPECT(jump(r, 'n') && r.clicked == "1");
   }
   {
     auto r = quanpin();
@@ -128,7 +130,7 @@ int main() {
     r.props["nova_qp_raw"] = "shishi";
     r.props["nova_qp_map"] = "0,0,3,3,6";
     EXPECT(jump(r, 'h') &&
-           r.clicked == "5");  // Find original pinyin, not converted code.
+           r.clicked == "2");  // Find original pinyin, not converted code.
     r.props["nova_cursor"] = "3";
     r.props["nova_qp_caret"] = "5:3";
     EXPECT(jump(r, 'h') && r.clicked == "2");
@@ -136,16 +138,16 @@ int main() {
         "uuuu";  // Another double-pinyin layout's actual keys.
     r.props["nova_qp_map"] = "0,0,2,2,4";
     r.props["nova_cursor"] = "";
-    EXPECT(jump(r, 'u') && r.clicked == "4");
+    EXPECT(jump(r, 'u') && r.clicked == "1");
   }
   {
     FakeRime r;
-    EXPECT(jump(r, 'n', 8, 8) && r.props["nova_cursor"] == "5");
+    EXPECT(jump(r, 'n', 8, 8) && r.props["nova_cursor"] == "1");
     EXPECT(jump(r, 'n', 8 | 2, 8) &&
-           r.props["nova_cursor"] == "1");  // CapsLock allowed.
-    EXPECT(jump(r, 'n', 12, 12) && r.props["nova_cursor"] == "5");
+           r.props["nova_cursor"] == "5");  // CapsLock allowed.
+    EXPECT(jump(r, 'n', 12, 12) && r.props["nova_cursor"] == "1");
     EXPECT(!jump(r, 'n', 12 | 1, 12));
-    EXPECT(jump(r, 'n', 4 | 2, 4) && r.props["nova_cursor"] == "1");
+    EXPECT(jump(r, 'n', 4 | 2, 4) && r.props["nova_cursor"] == "5");
     // Left/right variants are normalized to these same masks by
     // ConvertKeyEvent.
   }
@@ -159,6 +161,35 @@ int main() {
     EXPECT(r.props["nova_cursor"] == before.at("nova_cursor"));
     EXPECT(r.props["nova_qp_caret"] == before.at("nova_qp_caret"));
     EXPECT(r.props["nova_alt_page"] == before.at("nova_alt_page"));
+  }
+  for (unsigned mode : {1u, 2u}) {
+    FakeRime r;
+    r.input = "zfmele";
+    EXPECT(jump(r, 'f', 4, 4, mode) && r.writes == 0);
+    EXPECT(jump(r, 'z', 4, 4, mode));
+    EXPECT(r.props["nova_cursor"] == (mode == 1 ? "0" : "2"));
+    EXPECT(r.props["nova_jump_before"] == (mode == 1 ? "zfmele|0" : ""));
+    r = FakeRime();
+    r.input = "kjkj";
+    for (const char* expected :
+         (mode == 1 ? std::initializer_list<const char*>{"0", "2", "0"}
+                    : std::initializer_list<const char*>{"2", "4", "2"})) {
+      EXPECT(jump(r, 'k', 4, 4, mode));
+      EXPECT(r.props["nova_cursor"] == expected);
+    }
+    r = quanpin();
+    r.input = "vsgo";
+    r.props["nova_qp_raw"] = "zhongguo";
+    r.props["nova_qp_map"] = "0,0,5,5,8";
+    EXPECT(jump(r, 'h', 4, 4, mode) && r.writes == 0);
+    EXPECT(jump(r, 'v', 4, 4, mode) && r.writes == 0);
+    EXPECT(jump(r, 'z', 4, 4, mode));
+    EXPECT(r.clicked == (mode == 1 ? "0" : "5"));
+    r = FakeRime();
+    r.input = "niREhk";
+    EXPECT(jump(r, 'r', 4, 4, mode) && r.writes == 0);
+    EXPECT(jump(r, 'h', 4, 4, mode));
+    EXPECT(r.props["nova_cursor"] == (mode == 1 ? "4" : "6"));
   }
   for (const char* map :
        {"", "0,0,2", "0,0,2,2,4,4", "0,0,2,2,4,", "0,3,2,2,4", "1,1,2,2,4",

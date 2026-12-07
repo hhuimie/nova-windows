@@ -256,6 +256,16 @@ inline void set_letter_jump_modifier(DWORD modifier) {
   set_reg_dword(L"NovaLetterJumpModifier", v);
 }
 
+// 字母定位：0 任意字母（旧模式）；1 按音节首字母停在音节前（默认）；2 停在整个音节后。
+inline DWORD letter_jump_mode() {
+  const DWORD v = reg_dword(L"NovaLetterJumpMode", 1);
+  return v <= 2 ? v : 1;
+}
+
+inline void set_letter_jump_mode(DWORD mode) {
+  set_reg_dword(L"NovaLetterJumpMode", mode <= 2 ? mode : 1);
+}
+
 // 自动展开备选：auto（默认）/ focus_only（仅焦点或辅码）/ off（关闭）。
 inline std::wstring overview_mode() {
   const std::wstring v = reg_string(L"NovaOverviewMode");

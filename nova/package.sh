@@ -84,6 +84,7 @@ rm "$D/nova_aux/nova_wx.base.xz"
 [ -s "$D/nova_aux/nova_wx.base.txt" ] || { echo "缺少辅助码数据 nova_aux/nova_wx.base.txt"; exit 1; }
 # 插件：老用户的打法、辅助码都要在（小鹤、微软、搜狗没了会悄悄回到自然码）。
 python3 -I nova/win-setup/normalize_data.py "$D"
+python3 -I nova/win-setup/patch_letter_focus.py "$D"
 for f in zrm/keys.tsv flypy/keys.tsv mspy/keys.tsv sogou/keys.tsv aux-zrm/_aux.tsv aux-flypy/_aux.tsv aux-moqi/_aux.tsv; do
   [ -s "$D/plugins/$f" ] || { echo "缺少内置插件 plugins/$f（nova-macos 要先用 scripts/build-nova.sh 编出带插件的 app）"; exit 1; }
 done

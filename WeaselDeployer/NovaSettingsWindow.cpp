@@ -42,6 +42,8 @@ enum : int {
   IDC_CAPS_SHIFT = 171,
   IDC_OVERVIEW_MODE = 172,
   IDC_LETTER_JUMP_MODIFIER = 173,
+  IDC_LETTER_JUMP_MODE = 174,
+  IDC_OPEN_LETTER_JUMP = 175,
   IDC_PLUGIN_LIST = 180,
   IDC_PLUGIN_IMPORT = 181,
   IDC_DELETE = 182,
@@ -53,6 +55,7 @@ enum : int {
 enum Page {
   kLayoutPage,
   kOptionsPage,
+  kLetterJumpPage,
   kAppearancePage,
   kPluginsPage,
   kHelpPage,
@@ -83,7 +86,7 @@ struct Window {
 
   HWND toggles[6] = {};
   HWND inline_candidate = NULL, caps_shift = NULL, overview_mode = NULL;
-  HWND letter_jump_modifier = NULL;
+  HWND letter_jump_modifier = NULL, letter_jump_mode = NULL;
 
   // 插件页
   HWND list = NULL, details = NULL, problems = NULL;
@@ -216,7 +219,7 @@ std::vector<LayoutItem> layout_items() {
 // 按现在的单选个数重新排「输入方式」页上的控件。
 void place_layout_page() {
   int y = kTop;
-  move(g->layout_title, kX, y, kW, 20);
+  move(g->layout_title, kX, y, kW - 160, 20);
   y += 26;
   for (HWND r : g->layout_radios) {
     move(r, kX + 8, y, kW - 8, 22);
@@ -641,6 +644,17 @@ constexpr LetterJumpModifierOption kLetterJumpModifiers[] = {
     {0, L"关闭"},
 };
 
+struct LetterJumpModeOption {
+  DWORD mode;
+  const wchar_t* label;
+};
+
+constexpr LetterJumpModeOption kLetterJumpModes[] = {
+    {0, L"任意字母（旧模式）"},
+    {1, L"音节首字母 → 音节前（默认）"},
+    {2, L"音节首字母 → 整个音节后"},
+};
+
 void sync_options() {
   for (size_t i = 0; i < std::size(g->toggles); ++i)
     Button_SetCheck(g->toggles[i], nova::toggle(nova::kToggles[i])
@@ -667,6 +681,13 @@ void sync_options() {
       break;
     }
   }
+  const DWORD mode = nova::letter_jump_mode();
+  for (int i = 0; i < (int)std::size(kLetterJumpModes); ++i) {
+    if (mode == kLetterJumpModes[i].mode) {
+      ComboBox_SetCurSel(g->letter_jump_mode, i);
+      break;
+    }
+  }
 }
 
 void build() {
@@ -678,9 +699,8 @@ void build() {
                            rc.bottom - g->px(16), g->hwnd,
                            (HMENU)(INT_PTR)IDC_TAB, GetModuleHandle(NULL), NULL);
   SendMessageW(g->tab, WM_SETFONT, (WPARAM)g->font, TRUE);
-  const wchar_t* titles[kPageCount] = {L"输入方式", L"选项",     L"外观",
-                                       L"插件",     L"使用说明", L"高级",
-                                       L"关于"};
+  const wchar_t* titles[kPageCount] = {L"输入方式", L"选项", L"字母定位", L"外观",
+                                      L"插件", L"使用说明", L"高级", L"关于"};
   for (int i = 0; i < kPageCount; ++i) {
     TCITEMW item = {TCIF_TEXT};
     item.pszText = (LPWSTR)titles[i];
@@ -691,7 +711,9 @@ void build() {
 
   // 输入方式：打法（开着的双拼插件和全拼）、辅助码（开着的辅助码插件），更多方案在「插件」页打开。
   // 位置由 place_layout_page 按打法的个数排。
-  g->layout_title = label(kLayoutPage, L"打法", x, top, wd, 20, true);
+  g->layout_title = label(kLayoutPage, L"打法", x, top, wd - 160, 20, true);
+  add(kLayoutPage, L"BUTTON", L"字母定位设置…", BS_PUSHBUTTON | WS_TABSTOP,
+      x + wd - 144, top - 4, 144, 26, IDC_OPEN_LETTER_JUMP);
   g->layout_hint = label(
       kLayoutPage,
       L"马上生效。双拼和全拼学到的词互通，切换不会丢。托盘菜单「输入方式」里也能换"
@@ -769,22 +791,43 @@ void build() {
   for (const auto& m : kOverviewModes)
     ComboBox_AddString(g->overview_mode, m.label);
   y += 30;
-  label(kOptionsPage, L"字母定位修饰键：", x, y + 3, 120, 20);
+  label(kOptionsPage, L"中英切换：单按 Shift。", x, y, wd, 20);
+
+  // 字母定位单独成页，避免混在通用开关下方。
+  y = top;
+  label(kLetterJumpPage, L"字母定位", x, y, wd, 22, true);
+  y += 30;
+  label(kLetterJumpPage, L"未上屏时，按修饰键 + 字母定位；改完立即生效。", x, y, wd, 20);
+  y += 32;
+  label(kLetterJumpPage, L"修饰键：", x, y + 3, 90, 20);
   g->letter_jump_modifier =
-      add(kOptionsPage, WC_COMBOBOXW, L"",
-          CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, x + 124, y, 180, 140,
+      add(kLetterJumpPage, WC_COMBOBOXW, L"",
+          CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, x + 96, y, 280, 140,
           IDC_LETTER_JUMP_MODIFIER);
   for (const auto& m : kLetterJumpModifiers)
     ComboBox_AddString(g->letter_jump_modifier, m.label);
-  y += 30;
-  label(kOptionsPage,
-        L"仅有未上屏输入时，接管所选修饰键 + 字母的全部快捷键。\n"
-        L"例如选 Ctrl 时，Ctrl+C / Ctrl+K 也用于定位字母。\n"
+  y += 38;
+  label(kLetterJumpPage, L"定位方式：", x, y + 3, 90, 20);
+  g->letter_jump_mode =
+      add(kLetterJumpPage, WC_COMBOBOXW, L"",
+          CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, x + 96, y, 280, 120,
+          IDC_LETTER_JUMP_MODE);
+  for (const auto& m : kLetterJumpModes)
+    ComboBox_AddString(g->letter_jump_mode, m.label);
+  y += 40;
+  label(kLetterJumpPage,
+        L"音节按当前全拼 / 双拼方案识别。\n"
+        L"先匹配最左侧；重复按同一字母向右查找，到末尾后循环。\n"
+        L"例如自然码 zfmele：Z 匹配 zf；选音节前停在 z 前，\n"
+        L"选音节后停在 zf 后。F 仅在任意字母模式下匹配。",
+        x, y, wd, 84);
+  y += 96;
+  label(kLetterJumpPage,
+        L"组词时接管所选修饰键 + 字母的全部快捷键。\n"
+        L"例如选 Ctrl 时，Ctrl+C / Ctrl+K 也用于定位。\n"
         L"上屏或取消后恢复应用快捷键；左右 Ctrl / Alt 均可。\n"
-        L"额外按住 Shift 不触发定位；选「关闭」停用此功能。",
-        x, y, wd, 80);
-  y += 84;
-  label(kOptionsPage, L"中英切换：单按 Shift。", x, y, wd, 20);
+        L"额外按住 Shift 不触发；选「关闭」停用字母定位。",
+        x, y, wd, 84);
 
   // 外观：主题选择和编辑器，见 NovaThemeUI.cpp。
   nova_theme_ui::Fonts fonts;
@@ -925,6 +968,16 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
       }
+      if (id == IDC_LETTER_JUMP_MODE) {
+        if (HIWORD(wp) != CBN_SELCHANGE)
+          break;
+        const int sel = ComboBox_GetCurSel(g->letter_jump_mode);
+        if (sel >= 0 && sel < (int)std::size(kLetterJumpModes)) {
+          nova::set_letter_jump_mode(kLetterJumpModes[sel].mode);
+          notify_server();
+        }
+        return 0;
+      }
       if (HIWORD(wp) != BN_CLICKED)
         break;
       if (id >= IDC_LAYOUT && id < IDC_LAYOUT + (int)g->layout_ids.size()) {
@@ -954,6 +1007,9 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         std::filesystem::create_directories(nova_store::user_dir(), ec);
         ShellExecuteW(NULL, L"open", nova_store::user_dir().c_str(), NULL, NULL,
                       SW_SHOWNORMAL);
+      } else if (id == IDC_OPEN_LETTER_JUMP) {
+        select_page(kLetterJumpPage);
+        SetFocus(g->letter_jump_modifier);
       } else if (id == IDC_OPEN_DIR) {
         ShellExecuteW(NULL, L"open", WeaselUserDataPath().c_str(), NULL, NULL,
                       SW_SHOWNORMAL);

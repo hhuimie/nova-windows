@@ -40,6 +40,8 @@ try {
     # Fix the Win32 AUX device basename; this step never changes the model or dictionaries.
     & python -I "$PSScriptRoot/normalize_data.py" $data
     if ($LASTEXITCODE -ne 0) { throw 'Static data normalization failed' }
+    & python -I "$PSScriptRoot/patch_letter_focus.py" $data
+    if ($LASTEXITCODE -ne 0) { throw 'Syllable-start focus patch failed' }
     Copy-Item -LiteralPath "$repo/nova/help.html" -Destination "$data/help.html" -Force
     $required = @(
         'nova.schema.yaml', 'weasel.yaml', 'lua/nova_quanpin.lua',
@@ -68,7 +70,7 @@ try {
         url = $url
         sha256 = $expectedHash
         extraction = '7z: data/* only; installer never executed'
-        modifications = @('Win32 AUX filename normalization', 'help.html from current fork checkout')
+        modifications = @('Win32 AUX filename normalization', 'input-bound right-side syllable focus in nova_sentences.lua', 'help.html from current fork checkout')
     } | ConvertTo-Json | Set-Content -Encoding utf8 "$logs/data-source.json"
     Write-Host 'Static Nova data verified; all model, Lua, precompiled dictionary and plugin content came from one release.'
 } finally {

@@ -12,9 +12,36 @@ SOURCE = Path(__file__).resolve().parents[1] / "win-setup" / "normalize_data.py"
 spec = importlib.util.spec_from_file_location("normalize_data", SOURCE)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+focus_spec = importlib.util.spec_from_file_location("patch_letter_focus", SOURCE.parent / "patch_letter_focus.py")
+focus_patch = importlib.util.module_from_spec(focus_spec)
+focus_spec.loader.exec_module(focus_patch)
 
 
 class InstallerDataTests(unittest.TestCase):
+    def test_syllable_focus_patch_is_exact_and_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lua").mkdir()
+            for filename in {row[0] for row in focus_patch.PATCHES}:
+                source = "\n".join(row[1] for row in focus_patch.PATCHES if row[0] == filename)
+                (root / "lua" / filename).write_bytes(source.encode("utf-8"))
+            lua = root / "lua" / "nova_sentences.lua"
+            self.assertTrue(focus_patch.patch(root))
+            patched = lua.read_bytes()
+            self.assertIn(focus_patch.NEW.encode(), patched)
+            self.assertFalse(focus_patch.patch(root))
+            self.assertEqual(lua.read_bytes(), patched)
+
+    def test_unknown_syllable_focus_source_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lua").mkdir()
+            lua = root / "lua" / "nova_sentences.lua"
+            lua.write_bytes(b"unsupported source")
+            with self.assertRaisesRegex(ValueError, "Unsupported"):
+                focus_patch.patch(root)
+            self.assertEqual(lua.read_bytes(), b"unsupported source")
+
     def test_windows_device_names(self):
         for name in ("aux.tsv", "AUX", "aux.TSV", "CON.txt", "LPT1.yaml", "COM9", "COM¹.txt",
                      "NUL.", "PRN.data", "CONIN$", "bad.", "bad ", "bad:name"):
