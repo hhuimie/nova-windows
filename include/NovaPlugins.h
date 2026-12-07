@@ -545,9 +545,45 @@ inline bool ignored_name(const std::string& name) {
   return name == ".DS_Store" || name == "__MACOSX";
 }
 
+// Win32 reserves device names even with an extension (AUX.tsv is AUX).
+inline bool windows_reserved_name(const std::string& name) {
+  std::string stem = lower(name.substr(0, name.find('.')));
+  while (!stem.empty() && stem.back() == ' ')
+    stem.pop_back();
+  return stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
+         stem == "conin$" || stem == "conout$" ||
+         (stem.size() == 4 && (starts_with(stem, "com") || starts_with(stem, "lpt")) &&
+          stem[3] >= '1' && stem[3] <= '9');
+}
+
+// Keep manifest names and hashes portable; only the Windows disk spelling differs.
+inline std::string disk_file_name(const std::string& logical) {
+#ifdef _WIN32
+  if (logical == "aux.tsv")
+    return "_aux.tsv";
+#endif
+  return logical;
+}
+
+inline std::string logical_file_name(const std::string& disk) {
+#ifdef _WIN32
+  if (disk == "_aux.tsv")
+    return "aux.tsv";
+#endif
+  return disk;
+}
+
+inline fs::path data_path(const fs::path& dir, const std::string& logical) {
+  return dir / fs::u8path(disk_file_name(logical));
+}
+
 inline bool valid_id(const std::string& id) {
   if (id.empty() || id.size() > 64)
     return false;
+#ifdef _WIN32
+  if (windows_reserved_name(id))
+    return false;
+#endif
   for (char c : id)
     if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
       return false;
@@ -560,6 +596,10 @@ inline bool valid_file_name(const std::string& name) {
   };
   if (name.empty() || name.size() > 128 || !alnum(name[0]))
     return false;
+#ifdef _WIN32
+  if ((windows_reserved_name(name) && name != "aux.tsv") || name.back() == '.')
+    return false;
+#endif
   for (char c : name)
     if (!(alnum(c) || c == '.' || c == '_' || c == '-'))
       return false;
@@ -1310,6 +1350,80 @@ inline const std::vector<std::string>& builtin_order() {
   return v;
 }
 
+// A runner keeps archive extraction testable without installing or registering an IME.
+inline bool extract_windows_plugin_archive(
+    const fs::path& zip, const fs::path& dir,
+    const std::function<int(const std::wstring&, std::string*)>& run,
+    std::vector<std::string>* problems, std::string* failure) {
+  auto quote = [](const fs::path& p) { return L"\"" + p.wstring() + L"\""; };
+  std::error_code ec;
+  std::string listing;
+  if (run(L"-tf " + quote(zip), &listing) != 0) {
+    *failure = u8"不是有效的 .novaplugin（zip）文件";
+    return false;
+  }
+  std::set<std::string> destinations;
+  std::vector<std::string> aux_entries;
+  for (auto entry : split(listing, '\n')) {
+    if (!entry.empty() && entry.back() == '\r')
+      entry.pop_back();
+    if (entry.empty())
+      continue;
+    std::string slashed = entry;
+    std::replace(slashed.begin(), slashed.end(), '\\', '/');
+    const auto parts = split(slashed, '/');
+    const bool absolute = slashed[0] == '/' || (slashed.size() > 1 && slashed[1] == ':');
+    bool invalid = absolute || std::find(parts.begin(), parts.end(), "..") != parts.end();
+    for (size_t i = 0; i < parts.size(); ++i) {
+      const auto& part = parts[i];
+      if (part.empty() || part == ".")
+        continue;
+      // Only the canonical AUX payload has a safe disk mapping; directories do not.
+      if ((windows_reserved_name(part) && !(i + 1 == parts.size() && part == "aux.tsv")) ||
+          part.back() == '.' || part.back() == ' ' || part.find_first_of(":*?\"<>|") != std::string::npos)
+        invalid = true;
+    }
+    if (!parts.back().empty()) {
+      const fs::path relative = fs::u8path(slashed).lexically_normal();
+      const std::string destination = lower(
+          (relative.parent_path() / fs::u8path(disk_file_name(parts.back()))).generic_u8string());
+      if (!destinations.insert(destination).second)
+        invalid = true;
+      if (parts.back() == "aux.tsv")
+        aux_entries.push_back(entry);
+    }
+    if (invalid)
+      problems->push_back(entry + u8"：zip 里的路径不合规");
+  }
+  if (!problems->empty())
+    return false;
+  std::string ignored;
+  // The Windows bsdtar build has no -s support. Stream AUX members separately.
+  if (run(L"-xf " + quote(zip) + L" -C " + quote(dir) + L" --exclude aux.tsv", &ignored) != 0) {
+    *failure = u8"解不开 " + zip.filename().u8string();
+    return false;
+  }
+  for (const auto& entry : aux_entries) {
+    const fs::path relative = fs::u8path(entry).lexically_normal();
+    fs::path parent = dir;
+    for (const auto& part : relative.parent_path()) {
+      parent /= part;
+      if (fs::is_symlink(fs::symlink_status(parent, ec))) {
+        *failure = u8"zip 里的辅助码路径不能经过链接";
+        return false;
+      }
+    }
+    fs::create_directories(parent, ec);
+    std::string payload;
+    if (ec || run(L"-xOf " + quote(zip) + L" -- " + quote(fs::u8path(entry)), &payload) != 0 ||
+        !write_file(data_path(parent, "aux.tsv"), payload)) {
+      *failure = u8"解不开辅助码 " + entry;
+      return false;
+    }
+  }
+  return true;
+}
+
 struct Folder {
   Files files;
   std::optional<std::string> manifest;
@@ -1325,7 +1439,7 @@ inline Folder read_folder(const fs::path& dir) {
     entries.emplace_back(u8name(it->path()), it->path());
   std::sort(entries.begin(), entries.end());
   for (const auto& e : entries) {
-    const std::string& name = e.first;
+    const std::string name = logical_file_name(e.first);
     if (ignored_name(name) || name == "manifest.yaml")
       continue;
     std::error_code sec;
@@ -1334,9 +1448,10 @@ inline Folder read_folder(const fs::path& dir) {
       continue;
     }
     std::string data;
-    if (read_file(e.second, &data))
-      out.files[name] = std::move(data);
-    else
+    if (read_file(e.second, &data)) {
+      if (!out.files.emplace(name, std::move(data)).second)
+        out.errors.push_back(name + u8"：重复的插件文件名");
+    } else
       out.errors.push_back(name + u8" 读不出来");
   }
   const fs::path mpath = dir / "manifest.yaml";
@@ -1529,7 +1644,7 @@ inline ImportResult install_folder(const fs::path& root,
   fs::create_directories(staging, ec);
   bool written = !ec && write_file(staging / "manifest.yaml", *f.manifest);
   for (const auto& kv : f.files)
-    written = written && write_file(staging / fs::u8path(kv.first), kv.second);
+    written = written && write_file(data_path(staging, kv.first), kv.second);
   const fs::path target = user / fs::u8path(id);
   if (written) {
     fs::remove_all(target, ec);

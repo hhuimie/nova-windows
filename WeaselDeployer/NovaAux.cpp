@@ -203,7 +203,7 @@ bool Builder::run(const std::wstring& scheme) {
   fs::create_directories(user, ec);
   std::string missing;
   const bool generated = generate(
-      aux_dir() / L"nova_wx.base.txt", plugin->dir / L"aux.tsv", plugin->label,
+      aux_dir() / L"nova_wx.base.txt", nova_plugins::data_path(plugin->dir, "aux.tsv"), plugin->label,
       user / kSources[0], user / kSources[1], [this](double p) { set(0, p); },
       &missing);
   auto drop_sources = [&] {

@@ -1,0 +1,126 @@
+name: Nova fork installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/ctrl-letter-navigation]
+
+permissions:
+  contents: read
+
+jobs:
+  data-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test POSIX data normalization and manifest validation
+        run: python3 -I nova/tests/run_installer_data_tests.py
+
+  installer:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: nova-build/nova-windows
+    env:
+      NOVA_ROOT: ${{ github.workspace }}\nova-build
+      NOVA_VERSION: 1.0.5.6-custom
+      NOVA_VI_VERSION: 1.0.5.6
+      NOVA_MACOS_COMMIT: 189a5dba2676e959496fc9e4c7659256d2ff5049
+    steps:
+      - name: Check out this fork and selected revision
+        uses: actions/checkout@v4
+        with:
+          path: nova-build/nova-windows
+          persist-credentials: false
+
+      - name: Check out pinned shared Nova sources
+        uses: actions/checkout@v4
+        with:
+          repository: nova-ime/nova-macos
+          ref: ${{ env.NOVA_MACOS_COMMIT }}
+          path: nova-build/nova-macos
+          persist-credentials: false
+
+      - name: Verify source identity and prepare tools
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git -C ../nova-macos rev-parse HEAD) -ne $env:NOVA_MACOS_COMMIT) { throw 'Shared source commit mismatch' }
+          if (!(Test-Path "$env:NOVA_ROOT/nova-windows/.git")) { throw 'Current fork checkout must be the build source' }
+          New-Item -ItemType Directory -Force "$env:NOVA_ROOT/logs" | Out-Null
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.ATL -property installationPath
+          if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Visual Studio 2022 with C++ ATL is required' }
+          if (!(Test-Path "${env:ProgramFiles(x86)}/Windows Kits/10/Include/10.0.22621.0/um/Windows.h")) { throw 'Windows SDK 10.0.22621.0 is required by versions.bat' }
+          if (!(Test-Path "${env:ProgramFiles(x86)}/NSIS/makensis.exe")) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
+          }
+          if (!(Test-Path "$env:ProgramFiles/7-Zip/7z.exe")) { throw 'Runner 7-Zip is required for NSIS data extraction' }
+
+      - name: Prepare verified static Nova data without running installer
+        run: ./nova/win-setup/prepare-installer-data.ps1
+
+      - name: Run letter navigation and installer regression tests
+        shell: cmd
+        run: |
+          @echo off
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          call nova\tests\run_letter_jump.bat > "%NOVA_ROOT%\logs\letter-navigation-tests.log" 2>&1
+          set "RESULT=%errorlevel%"
+          type "%NOVA_ROOT%\logs\letter-navigation-tests.log"
+          if not "%RESULT%"=="0" exit /b %RESULT%
+          call nova\tests\plugins\run_windows_paths.bat > "%NOVA_ROOT%\logs\plugin-path-tests.log" 2>&1
+          set "RESULT=%errorlevel%"
+          type "%NOVA_ROOT%\logs\plugin-path-tests.log"
+          if not "%RESULT%"=="0" exit /b %RESULT%
+          cl /nologo /std:c++17 /EHsc /utf-8 /W4 /Iinclude nova\tests\plugins\novaplugin_check.cpp /Fo:build/plugin-paths/novaplugin_check.obj /Fe:build/plugin-paths/novaplugin_check.exe > "%NOVA_ROOT%\logs\plugin-checker-build.log" 2>&1
+          set "RESULT=%errorlevel%"
+          type "%NOVA_ROOT%\logs\plugin-checker-build.log"
+          if not "%RESULT%"=="0" exit /b %RESULT%
+          python -I nova\tests\run_installer_data_tests.py > "%NOVA_ROOT%\logs\installer-data-tests.log" 2>&1
+          set "RESULT=%errorlevel%"
+          type "%NOVA_ROOT%\logs\installer-data-tests.log"
+          exit /b %RESULT%
+
+      - name: Build Nova dependencies and x64 plus Win32 binaries
+        shell: cmd
+        run: |
+          @echo off
+          call nova\win-setup\setup.bat > "%NOVA_ROOT%\logs\setup.log" 2>&1
+          set "RESULT=%errorlevel%"
+          type "%NOVA_ROOT%\logs\setup.log"
+          exit /b %RESULT%
+
+      - name: Package fork installer and record provenance
+        run: ./nova/win-setup/package-installer.ps1
+
+      - name: Upload installer, checksums and build sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nova-1.0.5.6-custom-${{ github.sha }}
+          path: |
+            nova-build/nova-windows/output/archives/Nova-1.0.5.6-custom-installer.exe
+            nova-build/nova-windows/output/archives/SHA256SUMS
+            nova-build/nova-windows/output/archives/BUILD-SOURCES.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload diagnostics even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nova-build-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            nova-build/*.log
+            nova-build/logs/**
+            nova-build/nova-windows/output/archives/BUILD-SOURCES.json
+            nova-build/src/librime/build/CMakeCache.txt
+            nova-build/src/ggml/build/CMakeCache.txt
+          if-no-files-found: warn
+          retention-days: 14

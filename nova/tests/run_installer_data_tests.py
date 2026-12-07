@@ -1,0 +1,105 @@
+"""Regression tests for issue #25: AUX.tsv is a reserved Win32 device name."""
+import hashlib
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+import sys
+
+sys.dont_write_bytecode = True
+
+SOURCE = Path(__file__).resolve().parents[1] / "win-setup" / "normalize_data.py"
+spec = importlib.util.spec_from_file_location("normalize_data", SOURCE)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+class InstallerDataTests(unittest.TestCase):
+    def test_windows_device_names(self):
+        for name in ("aux.tsv", "AUX", "aux.TSV", "CON.txt", "LPT1.yaml", "COM9", "COM¹.txt",
+                     "NUL.", "PRN.data", "CONIN$", "bad.", "bad ", "bad:name"):
+            with self.subTest(name=name):
+                self.assertFalse(module.windows_name(name))
+        for name in ("_aux.tsv", "aux-flypy", "COM10.tsv", "keys.tsv", "manifest.yaml"):
+            self.assertTrue(module.windows_name(name))
+
+    def fixture(self, root, table_name="_aux.tsv", digest=None):
+        plugin = root / "plugins" / "aux-flypy"
+        plugin.mkdir(parents=True)
+        data = "你\tab\n".encode()
+        table = plugin / table_name
+        table.write_bytes(data)
+        digest = digest or hashlib.sha256(data).hexdigest()
+        (plugin / "manifest.yaml").write_text(
+            f"id: aux-flypy\ntype: aux\nfiles:\n  aux.tsv: {digest}\n", encoding="utf-8")
+        return plugin
+
+    def test_existing_safe_filename_and_manifest_are_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin = self.fixture(root)
+            before = (plugin / "manifest.yaml").read_bytes()
+            self.assertEqual(module.normalize_data(root), 0)
+            self.assertEqual(module.normalize_data(root, check_only=True), 0)
+            self.assertEqual((plugin / "manifest.yaml").read_bytes(), before)
+
+    def test_renames_portable_aux_name(self):
+        # POSIX can create AUX.tsv; Windows extraction is tested with _aux.tsv above.
+        import os
+        if os.name == "nt":
+            self.skipTest("ordinary Win32 paths reject AUX.tsv")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin = self.fixture(root, "aux.tsv")
+            with self.assertRaisesRegex(ValueError, "Reserved Windows"):
+                module.normalize_data(root, check_only=True)
+            self.assertEqual(module.normalize_data(root), 1)
+            self.assertTrue((plugin / "_aux.tsv").is_file())
+            self.assertFalse((plugin / "aux.tsv").exists())
+
+    def test_conflicting_portable_and_windows_tables_rejected(self):
+        import os
+        if os.name == "nt":
+            self.skipTest("ordinary Win32 paths reject AUX.tsv")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin = self.fixture(root, "aux.tsv")
+            (plugin / "_aux.tsv").write_bytes((plugin / "aux.tsv").read_bytes())
+            with self.assertRaisesRegex(ValueError, "Conflicting"):
+                module.normalize_data(root)
+            self.assertTrue((plugin / "aux.tsv").is_file())
+
+    def test_wrong_digest_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fixture(root, digest="0" * 64)
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                module.normalize_data(root)
+
+    def test_missing_auxiliary_table_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin = self.fixture(root)
+            (plugin / "_aux.tsv").unlink()
+            with self.assertRaisesRegex(ValueError, "Missing auxiliary"):
+                module.normalize_data(root)
+
+    def test_missing_data_directory_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(FileNotFoundError):
+                module.normalize_data(Path(tmp) / "missing")
+
+    def test_linked_data_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fixture(root)
+            try:
+                (root / "linked.txt").symlink_to(root / "plugins" / "aux-flypy" / "_aux.tsv")
+            except OSError:
+                self.skipTest("symlink privilege unavailable")
+            with self.assertRaisesRegex(ValueError, "Links/reparse"):
+                module.normalize_data(root)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -136,10 +136,6 @@ std::wstring tar_exe() {
   return std::wstring(dir) + L"\\tar.exe";
 }
 
-std::wstring quote(const fs::path& p) {
-  return L"\"" + p.wstring() + L"\"";
-}
-
 // zip 里有 .. 或绝对路径就不解（和 Mac 版一样先列一遍再解）。
 // 用 Windows 自带的 tar.exe（bsdtar，Windows 10 1803 起都有）解 zip。
 bool unzip(const fs::path& zip, const fs::path& dir, std::vector<std::string>* problems,
@@ -150,31 +146,9 @@ bool unzip(const fs::path& zip, const fs::path& dir, std::vector<std::string>* p
     *failure = u8"系统里没有 tar.exe，解不开 zip。请先解压，再选解开后的文件夹。";
     return false;
   }
-  std::string listing;
-  if (run(tar, L"-tf " + quote(zip), &listing) != 0) {
-    *failure = u8"不是有效的 .novaplugin（zip）文件";
-    return false;
-  }
-  for (auto entry : np::split(listing, '\n')) {
-    if (!entry.empty() && entry.back() == '\r')
-      entry.pop_back();
-    if (entry.empty())
-      continue;
-    std::string slashed = entry;
-    std::replace(slashed.begin(), slashed.end(), '\\', '/');
-    const auto parts = np::split(slashed, '/');
-    const bool absolute = slashed[0] == '/' || (slashed.size() > 1 && slashed[1] == ':');
-    if (absolute || std::find(parts.begin(), parts.end(), "..") != parts.end())
-      problems->push_back(entry + u8"：zip 里的路径不合规");
-  }
-  if (!problems->empty())
-    return false;
-  std::string ignored;
-  if (run(tar, L"-xf " + quote(zip) + L" -C " + quote(dir), &ignored) != 0) {
-    *failure = u8"解不开 " + zip.filename().u8string();
-    return false;
-  }
-  return true;
+  return np::extract_windows_plugin_archive(
+      zip, dir, [&](const std::wstring& args, std::string* out) { return run(tar, args, out); },
+      problems, failure);
 }
 
 fs::path temp_dir() {
