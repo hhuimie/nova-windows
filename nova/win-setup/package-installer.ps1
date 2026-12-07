@@ -32,6 +32,15 @@ try {
     if ($env:GITHUB_SHA -and $sourceCommit -ne $env:GITHUB_SHA) { throw 'Build source does not match selected workflow revision' }
     Copy-Item -LiteralPath "$root/src/librime/dist/bin/rime_deployer.exe" -Destination "$output/rime_deployer.exe" -Force
     Copy-Item -LiteralPath "$repo/LICENSE.txt" -Destination "$output/LICENSE.txt" -Force
+    Copy-Item -LiteralPath "$repo/WeaselSetup/WeaselLanguageProfile.ps1" -Destination "$output/WeaselLanguageProfile.ps1" -Force
+    @'
+@echo off
+start "" "%~dp0NovaServer.exe"
+'@ -replace "`r?`n", "`r`n" | Set-Content -LiteralPath "$output/start_service.bat" -Encoding ascii
+    @'
+@echo off
+"%~dp0NovaServer.exe" /q
+'@ -replace "`r?`n", "`r`n" | Set-Content -LiteralPath "$output/stop_service.bat" -Encoding ascii
     $binaries = @('weasel.dll', 'weaselx64.dll', 'NovaServer.exe', 'WeaselDeployer.exe', 'WeaselSetup.exe', 'rime.dll', 'rime_deployer.exe')
     foreach ($name in $binaries + @('start_service.bat', 'stop_service.bat', 'WeaselLanguageProfile.ps1', 'LICENSE.txt')) {
         $file = Get-Item -LiteralPath (Join-Path $output $name)
@@ -120,7 +129,7 @@ try {
         native_binaries = $binaryFiles
         data_files = $dataFiles
         installer = [ordered]@{ filename = (Split-Path $installer -Leaf); sha256 = Get-Digest $installer }
-        validation = @('letter navigation C++ regression', 'installer data Python regression', 'four-part installer PE version checked', 'raw NSIS data paths contain no reserved Win32 device names', 'all packed data files match staged SHA256 values')
+        validation = @('letter navigation C++ regression', 'installer data Python regression', 'real Rime full-pinyin and double-pinyin letter-jump integration regression', 'four-part installer PE version checked', 'raw NSIS data paths contain no reserved Win32 device names', 'all packed data files match staged SHA256 values')
         built_at_utc = [DateTime]::UtcNow.ToString('o')
     }
     $manifest = Join-Path $archives 'BUILD-SOURCES.json'

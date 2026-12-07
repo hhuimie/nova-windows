@@ -40,6 +40,12 @@ C:\nova\nova-windows\nova\win-setup\setup.bat
 
 在 Mac 上运行 `nova/package.sh`：它把 Mac 上的工作副本拷过去，调用 `build.bat`，取回程序打安装包。也可以在 Windows 上直接运行 `build.bat`，最后一行是 `[build] BUILD_OK` 就成了，日志在 `C:\nova\build-*.log`。
 
+## Fork 的 GitHub 安装包
+
+`Nova fork installer` 工作流检出当前 fork 提交及固定的共享源码，运行回归、编译 x64/Win32，再用 NSIS 打包。模型、Lua、插件和预编译词库来自固定 SHA256 的上游 1.0.5.5 安装包，只提取静态数据；`normalize_data.py` 将 Windows 禁用的 `aux.tsv` 落盘名转换成 `_aux.tsv`，清单与内容哈希保持不变。
+
+`package-installer.ps1` 生成服务启停脚本并复制语言配置助手，避免依赖旧机器的 output 目录。打包后检查原始 NSIS 路径、重新提取数据、核对逐文件 SHA256 和插件校验结果；产物附带 `SHA256SUMS` 与 `BUILD-SOURCES.json`。最后仅在一次性 GitHub runner 上做静默全新安装检查，不在开发者本机注册输入法。
+
 ## 注意
 
 - `.bat` 文件只能用 ASCII：cmd 按控制台代码页（中文系统是 GBK）解析批处理，UTF-8 的中文注释会被拆成命令执行。

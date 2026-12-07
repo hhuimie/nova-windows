@@ -97,8 +97,28 @@ jobs:
           type "%NOVA_ROOT%\logs\setup.log"
           exit /b %RESULT%
 
+      - name: Test raw and double-pinyin navigation with the built Rime engine
+        shell: cmd
+        run: |
+          @echo off
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          call nova\tests\run_letter_jump_engine.bat "%CD%\output\nova-data" "%NOVA_ROOT%\rime-engine-test-user" > "%NOVA_ROOT%\logs\rime-engine-tests.log" 2>&1
+          set "RESULT=%errorlevel%"
+          type "%NOVA_ROOT%\logs\rime-engine-tests.log"
+          exit /b %RESULT%
+
       - name: Package fork installer and record provenance
         run: ./nova/win-setup/package-installer.ps1
+
+      - name: Test fresh installation on disposable runner
+        timeout-minutes: 5
+        run: >-
+          ./nova/tests/installer_smoke.ps1
+          -Installer ./output/archives/Nova-1.0.5.6-custom-installer.exe
+          -BuildSources ./output/archives/BUILD-SOURCES.json
+          -Checker ./build/plugin-paths/novaplugin_check.exe
 
       - name: Upload installer, checksums and build sources
         uses: actions/upload-artifact@v4
