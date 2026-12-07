@@ -1,4 +1,4 @@
-﻿#include "stdafx.h"
+#include "stdafx.h"
 #include <RimeWithWeasel.h>
 #include <StringAlgorithm.hpp>
 #include <WeaselConstants.h>
@@ -13,6 +13,7 @@
 #include <rime_api.h>
 #include <NovaOptions.h>
 #include <NovaPlugins.h>
+#include <NovaLetterJump.h>
 
 #define TRANSPARENT_COLOR 0x00000000
 
@@ -325,8 +326,13 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
     m_active_session = ipc_id;
     return TRUE;
   }
-  Bool handled = rime_api->process_key(session_id, keyEvent.keycode,
-                                       expand_ibus_modifier(keyEvent.mask));
+  Bool handled =
+      ((keyEvent.mask &
+        (ibus::Modifier::CONTROL_MASK | ibus::Modifier::ALT_MASK)) &&
+       nova::HandleLetterJump(rime_api, session_id, keyEvent.keycode,
+                              keyEvent.mask, nova::letter_jump_modifier())) ||
+      rime_api->process_key(session_id, keyEvent.keycode,
+                            expand_ibus_modifier(keyEvent.mask));
   // vim_mode when keydown only
   if (!handled && !(keyEvent.mask & ibus::Modifier::RELEASE_MASK)) {
     bool isVimBackInCommandMode =

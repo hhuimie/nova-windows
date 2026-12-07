@@ -41,6 +41,7 @@ enum : int {
   IDC_INLINE = 170,
   IDC_CAPS_SHIFT = 171,
   IDC_OVERVIEW_MODE = 172,
+  IDC_LETTER_JUMP_MODIFIER = 173,
   IDC_PLUGIN_LIST = 180,
   IDC_PLUGIN_IMPORT = 181,
   IDC_DELETE = 182,
@@ -82,6 +83,7 @@ struct Window {
 
   HWND toggles[6] = {};
   HWND inline_candidate = NULL, caps_shift = NULL, overview_mode = NULL;
+  HWND letter_jump_modifier = NULL;
 
   // 插件页
   HWND list = NULL, details = NULL, problems = NULL;
@@ -627,6 +629,18 @@ constexpr OverviewModeOption kOverviewModes[] = {
     {L"off", L"关闭"},
 };
 
+struct LetterJumpModifierOption {
+  DWORD mask;
+  const wchar_t* label;
+};
+
+constexpr LetterJumpModifierOption kLetterJumpModifiers[] = {
+    {4, L"Ctrl（默认）"},
+    {8, L"Alt"},
+    {12, L"Ctrl+Alt"},
+    {0, L"关闭"},
+};
+
 void sync_options() {
   for (size_t i = 0; i < std::size(g->toggles); ++i)
     Button_SetCheck(g->toggles[i], nova::toggle(nova::kToggles[i])
@@ -646,6 +660,13 @@ void sync_options() {
     }
   }
   ComboBox_SetCurSel(g->overview_mode, ov_sel);
+  const DWORD modifier = nova::letter_jump_modifier();
+  for (int i = 0; i < (int)std::size(kLetterJumpModifiers); ++i) {
+    if (modifier == kLetterJumpModifiers[i].mask) {
+      ComboBox_SetCurSel(g->letter_jump_modifier, i);
+      break;
+    }
+  }
 }
 
 void build() {
@@ -748,6 +769,21 @@ void build() {
   for (const auto& m : kOverviewModes)
     ComboBox_AddString(g->overview_mode, m.label);
   y += 30;
+  label(kOptionsPage, L"字母定位修饰键：", x, y + 3, 120, 20);
+  g->letter_jump_modifier =
+      add(kOptionsPage, WC_COMBOBOXW, L"",
+          CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, x + 124, y, 180, 140,
+          IDC_LETTER_JUMP_MODIFIER);
+  for (const auto& m : kLetterJumpModifiers)
+    ComboBox_AddString(g->letter_jump_modifier, m.label);
+  y += 30;
+  label(kOptionsPage,
+        L"仅有未上屏输入时，接管所选修饰键 + 字母的全部快捷键。\n"
+        L"例如选 Ctrl 时，Ctrl+C / Ctrl+K 也用于定位字母。\n"
+        L"上屏或取消后恢复应用快捷键；左右 Ctrl / Alt 均可。\n"
+        L"额外按住 Shift 不触发定位；选「关闭」停用此功能。",
+        x, y, wd, 80);
+  y += 84;
   label(kOptionsPage, L"中英切换：单按 Shift。", x, y, wd, 20);
 
   // 外观：主题选择和编辑器，见 NovaThemeUI.cpp。
@@ -875,6 +911,16 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int sel = ComboBox_GetCurSel(g->overview_mode);
         if (sel >= 0 && sel < (int)std::size(kOverviewModes)) {
           nova::set_overview_mode(kOverviewModes[sel].id);
+          notify_server();
+        }
+        return 0;
+      }
+      if (id == IDC_LETTER_JUMP_MODIFIER) {
+        if (HIWORD(wp) != CBN_SELCHANGE)
+          break;
+        const int sel = ComboBox_GetCurSel(g->letter_jump_modifier);
+        if (sel >= 0 && sel < (int)std::size(kLetterJumpModifiers)) {
+          nova::set_letter_jump_modifier(kLetterJumpModifiers[sel].mask);
           notify_server();
         }
         return 0;

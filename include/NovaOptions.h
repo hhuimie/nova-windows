@@ -242,6 +242,20 @@ inline void set_caps_shift_to_chinese(bool on) {
   set_reg_dword(L"NovaCapsShiftToChinese", on ? 1 : 0);
 }
 
+// 字母定位修饰键，沿用 ibus 低位 mask：0 关闭、4 Ctrl（默认）、8 Alt、12 Ctrl+Alt。
+inline DWORD letter_jump_modifier() {
+  const DWORD v = reg_dword(L"NovaLetterJumpModifier", 4);
+  return (v == 0 || v == 4 || v == 8 || v == 12) ? v : 4;
+}
+
+inline void set_letter_jump_modifier(DWORD modifier) {
+  const DWORD v =
+      (modifier == 0 || modifier == 4 || modifier == 8 || modifier == 12)
+          ? modifier
+          : 4;
+  set_reg_dword(L"NovaLetterJumpModifier", v);
+}
+
 // 自动展开备选：auto（默认）/ focus_only（仅焦点或辅码）/ off（关闭）。
 inline std::wstring overview_mode() {
   const std::wstring v = reg_string(L"NovaOverviewMode");
