@@ -1,4 +1,4 @@
-﻿#include "stdafx.h"
+#include "stdafx.h"
 
 #include <WeaselIPCData.h>
 #include <thread>
@@ -97,6 +97,7 @@ STDMETHODIMP WeaselTSF::Activate(ITfThreadMgr* pThreadMgr,
 }
 
 STDMETHODIMP WeaselTSF::Deactivate() {
+  _UninitPreservedKey();
   m_client.EndSession();
 
   _InitTextEditSink(com_ptr<ITfDocumentMgr>());
@@ -172,6 +173,7 @@ ExitError:
 }
 
 STDMETHODIMP WeaselTSF::OnSetThreadFocus() {
+  _novaLetterJumpHasFocus = TRUE;
   std::wstring _ToggleImeOnOpenClose{};
   RegGetStringValue(HKEY_CURRENT_USER, L"Software\\Nova",
                     L"ToggleImeOnOpenClose", _ToggleImeOnOpenClose);
@@ -186,6 +188,7 @@ STDMETHODIMP WeaselTSF::OnSetThreadFocus() {
   return S_OK;
 }
 STDMETHODIMP WeaselTSF::OnKillThreadFocus() {
+  _novaLetterJumpHasFocus = FALSE;
   _AbortComposition();
   return S_OK;
 }
@@ -218,6 +221,8 @@ STDMETHODIMP WeaselTSF::OnActivated(REFCLSID clsid,
     _ShowLanguageBar(TRUE);
     _UpdateLanguageBar(_status);
   } else {
+    _novaLetterJumpAborted = TRUE;
+    _RefreshLetterJumpPreservedKeys();
     _DeleteCandidateList();
     _ShowLanguageBar(FALSE);
   }

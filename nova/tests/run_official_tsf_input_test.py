@@ -3,7 +3,6 @@ Run in a VS Developer Prompt; --self-test checks source/extraction without cl.
 This does not prove physical keyboard or external host routing.
 """
 import argparse
-import hashlib
 import os
 from pathlib import Path
 import re
@@ -12,7 +11,6 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE = "37e3628a46896d6776471246630daf16d79a55ed"
-SINK_SHA = "9cb120acec1b5503430ebdb0302e5df2e5c54e31d75036f8075f7f6d16c60d3a"
 NAMES = ("OnTestKeyDown", "OnKeyDown", "OnTestKeyUp", "OnKeyUp")
 
 
@@ -44,9 +42,15 @@ class WeaselTSF {
  public:
   BOOL _fTestKeyDownPending = FALSE, _fTestKeyUpPending = FALSE;
   BOOL _async_edit = FALSE;
+  bool preservedRoute = false;
   unsigned calls = 0, downCalls = 0, updates = 0;
   LONG messageTime = 100;
   std::string keys;
+  bool _RouteLetterJumpKey(ITfContext*, WPARAM, LPARAM, BOOL* eaten, bool) {
+    if (!preservedRoute) return false;
+    *eaten = FALSE;
+    return true;
+  }
   void _ProcessKeyEvent(WPARAM key, LPARAM lp, BOOL* eaten) {
     ++calls;
     if (!(static_cast<ULONG_PTR>(lp) & 0x80000000u)) {
@@ -55,7 +59,7 @@ class WeaselTSF {
     }
     *eaten = TRUE;  // Test accepted: host should subsequently call Real.
   }
-  void _UpdateComposition(ITfContext*) { ++updates; messageTime += 7; }
+  void _UpdateComposition(ITfContext*, bool) { ++updates; messageTime += 7; }
   STDMETHODIMP OnTestKeyDown(ITfContext*, WPARAM, LPARAM, BOOL*);
   STDMETHODIMP OnKeyDown(ITfContext*, WPARAM, LPARAM, BOOL*);
   STDMETHODIMP OnTestKeyUp(ITfContext*, WPARAM, LPARAM, BOOL*);
@@ -79,6 +83,12 @@ int main() {
     assert(eaten && paired.calls == before + 2);
   }
   assert(paired.keys == "ni" && paired.downCalls == 2);
+  WeaselTSF preserved;
+  preserved.preservedRoute = true;
+  preserved.OnTestKeyDown(&context, 'A', 1, &eaten);
+  assert(!eaten && preserved.calls == 0);
+  preserved.OnKeyDown(&context, 'A', 1, &eaten);
+  assert(!eaten && preserved.calls == 0);
   WeaselTSF direct;
   direct.OnKeyDown(&context, 'N', 1, &eaten);
   direct.OnKeyDown(&context, 'N', 1, &eaten);  // Real-only host, same tick.
@@ -105,10 +115,24 @@ def main():
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     source = (ROOT / "WeaselTSF/KeyEventSink.cpp").read_text(encoding="utf-8-sig")
-    if hashlib.sha256(source.encode()).hexdigest() != SINK_SHA:
-        raise ValueError("TSF key sink differs from official " + BASE + "; review native changes first")
+    official = subprocess.check_output(
+        ["git", "show", BASE + ":WeaselTSF/KeyEventSink.cpp"],
+        cwd=ROOT, text=True, encoding="utf-8")
+    ordinary = []
+    for name in NAMES:
+        route = "\n  if (_RouteLetterJumpKey(pContext, wParam, lParam, pfEaten, " + ("true" if name in ("OnKeyDown", "OnKeyUp") else "false") + "))\n    return S_OK;"
+        current = extract(source, name)
+        if route not in current:
+            raise ValueError(name + ": missing narrow locator ownership route")
+        current = current.replace(route, "", 1)
+        if current.count("_UpdateComposition(pContext, true);") != 1:
+            raise ValueError(name + ": missing explicit keyboard-origin marker")
+        current = current.replace("_UpdateComposition(pContext, true);", "_UpdateComposition(pContext);")
+        if current != extract(official, name):
+            raise ValueError(name + ": ordinary callback differs from official fallback")
+        ordinary.append(current)
     methods = "\n\n".join(extract(source, name) for name in NAMES)
-    print("PASS: official TSF key sink unchanged; four production callbacks extracted", flush=True)
+    print("PASS: four ordinary callback fallbacks match official baseline; narrow route extracted", flush=True)
     if args.self_test:
         return
     compiler = shutil.which("cl")

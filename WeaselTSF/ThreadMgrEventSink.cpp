@@ -11,6 +11,9 @@ STDMETHODIMP WeaselTSF::OnUninitDocumentMgr(ITfDocumentMgr* pDocMgr) {
 
 STDMETHODIMP WeaselTSF::OnSetFocus(ITfDocumentMgr* pDocMgrFocus,
                                    ITfDocumentMgr* pDocMgrPrevFocus) {
+  _novaLetterJumpAborted = TRUE;
+  _novaLetterJumpContext = nullptr;
+  _RefreshLetterJumpPreservedKeys();
   _InitTextEditSink(pDocMgrFocus);
 
   com_ptr<ITfDocumentMgr> pCandidateListDocumentMgr;
@@ -28,10 +31,16 @@ STDMETHODIMP WeaselTSF::OnSetFocus(ITfDocumentMgr* pDocMgrFocus,
 }
 
 STDMETHODIMP WeaselTSF::OnPushContext(ITfContext* pContext) {
+  _novaLetterJumpAborted = TRUE;
+  _novaLetterJumpContext = nullptr;
+  _RefreshLetterJumpPreservedKeys();
   return S_OK;
 }
 
 STDMETHODIMP WeaselTSF::OnPopContext(ITfContext* pContext) {
+  _novaLetterJumpAborted = TRUE;
+  _novaLetterJumpContext = nullptr;
+  _RefreshLetterJumpPreservedKeys();
   return S_OK;
 }
 

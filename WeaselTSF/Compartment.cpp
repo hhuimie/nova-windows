@@ -274,5 +274,6 @@ HRESULT WeaselTSF::_HandleCompartment(REFGUID guidCompartment) {
       _UpdateLanguageBar(_status);
     }
   }
+  _RefreshLetterJumpPreservedKeys();
   return S_OK;
 }

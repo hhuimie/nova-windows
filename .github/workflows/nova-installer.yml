@@ -1,0 +1,150 @@
+name: Nova mainline locator installer
+
+on:
+  push:
+    branches:
+      - feat/letter-jump-upstream
+
+permissions:
+  contents: read
+
+jobs:
+  source-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test mainline data and source contracts
+        run: |
+          python3 -B -I nova/tests/run_installer_data_tests.py
+          python3 -B -I nova/tests/run_official_tsf_input_test.py --self-test
+          python3 -B -I nova/tests/run_letter_jump_tsf_test.py --self-test
+          python3 -B -I nova/tests/run_letter_jump_tsf_boundary_test.py --self-test
+
+  installer:
+    needs: source-tests
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: nova-build/nova-windows
+    env:
+      NOVA_ROOT: ${{ github.workspace }}\nova-build
+      NOVA_VERSION: 1.0.5.9-locator
+      NOVA_VI_VERSION: 1.0.5.9
+      NOVA_MACOS_COMMIT: 189a5dba2676e959496fc9e4c7659256d2ff5049
+    steps:
+      - name: Check out mainline-based locator source
+        uses: actions/checkout@v4
+        with:
+          path: nova-build/nova-windows
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out pinned shared Nova sources
+        uses: actions/checkout@v4
+        with:
+          repository: nova-ime/nova-macos
+          ref: ${{ env.NOVA_MACOS_COMMIT }}
+          path: nova-build/nova-macos
+          persist-credentials: false
+
+      - name: Configure Visual Studio 2022 and Windows SDK
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          sdk: 10.0.22621.0
+
+      - name: Verify toolchain and prepare logs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git -C ../nova-macos rev-parse HEAD) -ne $env:NOVA_MACOS_COMMIT) { throw 'Shared source commit mismatch' }
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Build checkout does not match pushed commit' }
+          $nsis = Join-Path (Join-Path ${env:ProgramFiles(x86)} 'NSIS') 'makensis.exe'
+          if (!(Test-Path -LiteralPath $nsis)) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
+          }
+          if (!(Test-Path -LiteralPath "$env:ProgramFiles/7-Zip/7z.exe")) { throw '7-Zip is required' }
+          New-Item -ItemType Directory -Force "$env:NOVA_ROOT/logs" | Out-Null
+
+      - name: Prepare verified static Nova data
+        run: ./nova/win-setup/prepare-installer-data.ps1
+
+      - name: Run x64 production callback and boundary regressions
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -B -I nova/tests/run_official_tsf_input_test.py
+          if ($LASTEXITCODE -ne 0) { throw 'Ordinary TSF callback regression failed' }
+          python -B -I nova/tests/run_letter_jump_tsf_test.py
+          if ($LASTEXITCODE -ne 0) { throw 'Mixed TSF dispatch regression failed' }
+          python -B -I nova/tests/run_letter_jump_tsf_boundary_test.py
+          if ($LASTEXITCODE -ne 0) { throw 'Preserved registration/authorization regression failed' }
+          & ./nova/tests/run_letter_jump.bat
+          if ($LASTEXITCODE -ne 0) { throw 'Locator core regression failed' }
+          python -B -I nova/tests/run_letter_focus_tests.py
+          if ($LASTEXITCODE -ne 0) { throw 'Composition focus regression failed' }
+
+      - name: Build x64 and Win32 binaries from this commit
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./nova/win-setup/setup.bat *>&1 | Tee-Object "$env:NOVA_ROOT/logs/setup.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Nova dependency/binary build failed' }
+
+      - name: Test locator with the built Rime engine
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $shared = Join-Path (Get-Location).Path 'output/nova-data'
+          $freshUser = Join-Path $env:NOVA_ROOT 'rime-engine-test-user'
+          $runtime = Join-Path (Get-Location).Path 'output'
+          if (Test-Path -LiteralPath $freshUser) { throw 'Rime engine test user directory must be fresh' }
+          & ./nova/tests/run_letter_jump_engine.bat $shared $freshUser $runtime
+          if ($LASTEXITCODE -ne 0) { throw 'Built Rime locator integration test failed' }
+
+      - name: Package installer and build provenance
+        run: ./nova/win-setup/package-installer.ps1
+
+      - name: Smoke test the installer on this disposable GitHub runner
+        timeout-minutes: 5
+        run: >-
+          ./nova/tests/installer_smoke.ps1
+          -Installer ./output/archives/Nova-1.0.5.9-locator-installer.exe
+          -BuildSources ./output/archives/BUILD-SOURCES.json
+
+      - name: Verify locator settings UI and persistence
+        timeout-minutes: 3
+        run: >-
+          ./nova/tests/settings_ui_smoke.ps1
+          -Deployer "$env:RUNNER_TEMP/Nova Installer Acceptance/nova-1.0.5.9-locator/WeaselDeployer.exe"
+          -Receipt "$env:NOVA_ROOT/logs/settings-ui-smoke.json"
+
+      - name: Upload installer, checksum and build sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nova-1.0.5.9-locator-${{ github.sha }}
+          path: |
+            nova-build/nova-windows/output/archives/Nova-1.0.5.9-locator-installer.exe
+            nova-build/nova-windows/output/archives/SHA256SUMS
+            nova-build/nova-windows/output/archives/BUILD-SOURCES.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload diagnostics on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nova-build-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            nova-build/logs/**
+            nova-build/boost-x64.log
+            nova-build/boost-x86.log
+            nova-build/ggml.log
+            nova-build/build-librime.log
+            nova-build/build-weasel64.log
+            nova-build/build-weasel32.log
+            nova-build/nova-windows/output/archives/BUILD-SOURCES.json
+          if-no-files-found: warn
+          retention-days: 14

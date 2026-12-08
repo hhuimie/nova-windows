@@ -1,0 +1,167 @@
+"""Regression tests for issue #25: AUX.tsv is a reserved Win32 device name."""
+import hashlib
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+import sys
+
+sys.dont_write_bytecode = True
+
+SOURCE = Path(__file__).resolve().parents[1] / "win-setup" / "normalize_data.py"
+spec = importlib.util.spec_from_file_location("normalize_data", SOURCE)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+focus_spec = importlib.util.spec_from_file_location("patch_letter_focus", SOURCE.parent / "patch_letter_focus.py")
+focus_patch = importlib.util.module_from_spec(focus_spec)
+focus_spec.loader.exec_module(focus_patch)
+
+
+class InstallerDataTests(unittest.TestCase):
+    def test_syllable_focus_patch_is_exact_and_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lua").mkdir()
+            for filename in {row[0] for row in focus_patch.PATCHES}:
+                source = "\n".join(row[1] for row in focus_patch.PATCHES if row[0] == filename)
+                (root / "lua" / filename).write_bytes(source.encode("utf-8"))
+            lua = root / "lua" / "nova_sentences.lua"
+            self.assertTrue(focus_patch.patch(root))
+            for filename, _, new_text in focus_patch.PATCHES:
+                self.assertIn(new_text.encode(), (root / "lua" / filename).read_bytes())
+            snapshots = {path.name: path.read_bytes() for path in (root / "lua").iterdir()}
+            self.assertFalse(focus_patch.patch(root))
+            self.assertEqual(snapshots, {path.name: path.read_bytes() for path in (root / "lua").iterdir()})
+
+    def test_ambiguous_syllable_focus_source_is_rejected_without_writes(self):
+        for filename, old_text, new_text in focus_patch.PATCHES:
+            for state in ("duplicate old", "duplicate new", "mixed"):
+                with self.subTest(filename=filename, anchor=old_text, state=state):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        root = Path(tmp)
+                        (root / "lua").mkdir()
+                        patched = state != "duplicate old"
+                        for name in {row[0] for row in focus_patch.PATCHES}:
+                            source = "\n".join(row[2 if patched else 1] for row in focus_patch.PATCHES
+                                               if row[0] == name)
+                            (root / "lua" / name).write_bytes(source.encode())
+                        path = root / "lua" / filename
+                        extra = new_text if state == "duplicate new" else old_text
+                        path.write_bytes(path.read_bytes() + extra.encode())
+                        snapshots = {path.name: path.read_bytes() for path in (root / "lua").iterdir()}
+                        with self.assertRaisesRegex(ValueError, "Unsupported"):
+                            focus_patch.patch(root)
+                        self.assertEqual(snapshots, {path.name: path.read_bytes()
+                                                     for path in (root / "lua").iterdir()})
+
+    def test_unknown_late_syllable_focus_source_is_rejected_without_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lua").mkdir()
+            for filename in {row[0] for row in focus_patch.PATCHES}:
+                source = "\n".join(row[1] for row in focus_patch.PATCHES if row[0] == filename)
+                (root / "lua" / filename).write_bytes(source.encode())
+            (root / "lua" / "nova_quanpin.lua").write_bytes(b"unsupported source")
+            snapshots = {path.name: path.read_bytes() for path in (root / "lua").iterdir()}
+            with self.assertRaisesRegex(ValueError, "Unsupported"):
+                focus_patch.patch(root)
+            self.assertEqual(snapshots, {path.name: path.read_bytes() for path in (root / "lua").iterdir()})
+
+    def test_unknown_syllable_focus_source_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lua").mkdir()
+            lua = root / "lua" / "nova_sentences.lua"
+            lua.write_bytes(b"unsupported source")
+            with self.assertRaisesRegex(ValueError, "Unsupported"):
+                focus_patch.patch(root)
+            self.assertEqual(lua.read_bytes(), b"unsupported source")
+
+    def test_windows_device_names(self):
+        for name in ("aux.tsv", "AUX", "aux.TSV", "CON.txt", "LPT1.yaml", "COM9", "COM¹.txt",
+                     "NUL.", "PRN.data", "CONIN$", "bad.", "bad ", "bad:name"):
+            with self.subTest(name=name):
+                self.assertFalse(module.windows_name(name))
+        for name in ("_aux.tsv", "aux-flypy", "COM10.tsv", "keys.tsv", "manifest.yaml"):
+            self.assertTrue(module.windows_name(name))
+
+    def fixture(self, root, table_name="_aux.tsv", digest=None):
+        plugin = root / "plugins" / "aux-flypy"
+        plugin.mkdir(parents=True)
+        data = "你\tab\n".encode()
+        table = plugin / table_name
+        table.write_bytes(data)
+        digest = digest or hashlib.sha256(data).hexdigest()
+        (plugin / "manifest.yaml").write_text(
+            f"id: aux-flypy\ntype: aux\nfiles:\n  aux.tsv: {digest}\n", encoding="utf-8")
+        return plugin
+
+    def test_existing_safe_filename_and_manifest_are_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin = self.fixture(root)
+            before = (plugin / "manifest.yaml").read_bytes()
+            self.assertEqual(module.normalize_data(root), 0)
+            self.assertEqual(module.normalize_data(root, check_only=True), 0)
+            self.assertEqual((plugin / "manifest.yaml").read_bytes(), before)
+
+    def test_renames_portable_aux_name(self):
+        # POSIX can create AUX.tsv; Windows extraction is tested with _aux.tsv above.
+        import os
+        if os.name == "nt":
+            self.skipTest("ordinary Win32 paths reject AUX.tsv")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin = self.fixture(root, "aux.tsv")
+            with self.assertRaisesRegex(ValueError, "Reserved Windows"):
+                module.normalize_data(root, check_only=True)
+            self.assertEqual(module.normalize_data(root), 1)
+            self.assertTrue((plugin / "_aux.tsv").is_file())
+            self.assertFalse((plugin / "aux.tsv").exists())
+
+    def test_conflicting_portable_and_windows_tables_rejected(self):
+        import os
+        if os.name == "nt":
+            self.skipTest("ordinary Win32 paths reject AUX.tsv")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin = self.fixture(root, "aux.tsv")
+            (plugin / "_aux.tsv").write_bytes((plugin / "aux.tsv").read_bytes())
+            with self.assertRaisesRegex(ValueError, "Conflicting"):
+                module.normalize_data(root)
+            self.assertTrue((plugin / "aux.tsv").is_file())
+
+    def test_wrong_digest_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fixture(root, digest="0" * 64)
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                module.normalize_data(root)
+
+    def test_missing_auxiliary_table_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin = self.fixture(root)
+            (plugin / "_aux.tsv").unlink()
+            with self.assertRaisesRegex(ValueError, "Missing auxiliary"):
+                module.normalize_data(root)
+
+    def test_missing_data_directory_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(FileNotFoundError):
+                module.normalize_data(Path(tmp) / "missing")
+
+    def test_linked_data_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fixture(root)
+            try:
+                (root / "linked.txt").symlink_to(root / "plugins" / "aux-flypy" / "_aux.tsv")
+            except OSError:
+                self.skipTest("symlink privilege unavailable")
+            with self.assertRaisesRegex(ValueError, "Links/reparse"):
+                module.normalize_data(root)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -4,6 +4,7 @@
 #include <WeaselIPC.h>
 #include <WeaselIPCData.h>
 #include <NovaCapsShift.h>
+#include <NovaLetterJumpTSF.h>
 
 class CCandidateList;
 class CLangBarItemButton;
@@ -118,7 +119,7 @@ class WeaselTSF : public ITfTextInputProcessorEx,
                        BOOL endUI = TRUE);
   BOOL _ShowInlinePreedit(com_ptr<ITfContext> pContext,
                           const std::shared_ptr<weasel::Context> context);
-  void _UpdateComposition(com_ptr<ITfContext> pContext);
+  void _UpdateComposition(com_ptr<ITfContext> pContext, bool keyboardInput = false);
   BOOL _IsComposing();
   BOOL _IsCurrentComposition(ITfComposition* pComposition);
   void _SetComposition(com_ptr<ITfComposition> pComposition);
@@ -186,6 +187,11 @@ class WeaselTSF : public ITfTextInputProcessorEx,
 
   BOOL _InitPreservedKey();
   void _UninitPreservedKey();
+  void _RefreshLetterJumpPreservedKeys();
+  bool _LetterJumpAuthorized(ITfContext* pContext);
+  unsigned _LetterJumpPhysicalModifiers();
+  bool _RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
+                           LPARAM lParam, BOOL* pfEaten, bool realEvent);
 
   BOOL _InitLanguageBar();
   void _UninitLanguageBar();
@@ -216,6 +222,16 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   DWORD _dwTextEditSinkCookie, _dwTextLayoutSinkCookie;
   BYTE _lpbKeyState[256];
   BOOL _fTestKeyDownPending, _fTestKeyUpPending;
+  com_ptr<ITfKeystrokeMgr> _novaLetterJumpMgr;
+  bool _novaLetterJumpOwned[3][26] = {};
+  BOOL _novaLetterJumpHasFocus = FALSE;
+  BOOL _novaLetterJumpAborted = TRUE;
+  com_ptr<ITfContext> _novaLetterJumpContext;
+  DWORD _novaLetterJumpAppliedModifier = static_cast<DWORD>(-1);
+  BOOL _novaLetterJumpRegistrationRetry = TRUE;
+  bool _novaLetterJumpAltConsumed = false;
+  WPARAM _novaLetterJumpAltKey = 0;
+  bool _novaLetterJumpAltExtended = false;
 
   com_ptr<ITfContext> _pEditSessionContext;
   std::wstring _editSessionText;

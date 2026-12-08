@@ -402,9 +402,14 @@ BOOL WeaselTSF::_InsertText(com_ptr<ITfContext> pContext,
   return TRUE;
 }
 
-void WeaselTSF::_UpdateComposition(com_ptr<ITfContext> pContext) {
+void WeaselTSF::_UpdateComposition(com_ptr<ITfContext> pContext, bool keyboardInput) {
   HRESULT hr;
 
+  if (keyboardInput && _novaLetterJumpHasFocus &&
+      pContext == _pTextEditSinkContext) {
+    _novaLetterJumpContext = pContext;
+    _novaLetterJumpAborted = FALSE;
+  }
   _pEditSessionContext = pContext;
 
   _pEditSessionContext->RequestEditSession(
@@ -437,6 +442,9 @@ STDMETHODIMP WeaselTSF::OnCompositionTerminated(TfEditCookie ecWrite,
 }
 
 void WeaselTSF::_AbortComposition(bool clear) {
+  _novaLetterJumpAborted = TRUE;
+  _novaLetterJumpContext = nullptr;
+  _RefreshLetterJumpPreservedKeys();
   m_client.ClearComposition();
   if (_IsComposing()) {
     _EndComposition(_pEditSessionContext, clear);

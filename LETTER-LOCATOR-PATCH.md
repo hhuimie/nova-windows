@@ -1,12 +1,14 @@
 # 官方主线 + 独立字母定位补丁
 
+> **当前阶段：**定位增量与窄范围TSF接管均已实现；x64/x86 fake边界回归通过。完整主程序构建、安装/设置smoke及真实Chrome/记事本键盘验收仍待完成。详细实现和重跑见[接管与防重复交接](<F:/DSH/WorkSpace/nova-upstream-locator/HANDOFF-LOCATOR-TAKEOVER.md>)。
+
 ## 基线与范围
 
 - 用户所说的 main 对应此仓库的官方默认分支 **nova**。
 - 起点为官方提交 [37e3628a46896d6776471246630daf16d79a55ed](https://github.com/nova-ime/nova-windows/commit/37e3628a46896d6776471246630daf16d79a55ed)。
 - 独立工作区：F:/DSH/WorkSpace/nova-upstream-locator；分支 feat/letter-jump-upstream。
 - 旧 fork 分支及未提交现场原样保留；不依赖、等待或下载旧 CI 产物，不把旧安装包当作本分支产物。
-- **整个 WeaselTSF 目录与官方基线一致**，未移入旧 fork 的时间戳配对结构、PreserveKey 注册、Alt 消费或原生定向诊断。
+- 起始 e92adff 时整个 WeaselTSF 目录与官方基线一致；当前仅为定位Preserved注册、授权及单一派发改动必要的TSF文件，未移入旧 fork 的时间戳配对结构或原生定向诊断。
 - 不带候选范围过滤、候选排序、模型/词库更换、AUX 导入器修复、旧 Space 实验或插件框架改造。
 
 ## 功能
@@ -17,7 +19,7 @@
 - 关闭、英文、无组合等状态不触发；匹配组合中无对应字母时保持原位置。定位不上屏，Space 仍走现有整句提交。
 - 设置入口为“设置 → 选项 → 字母定位”，仅新增两个下拉，不复制旧 fork 的独立页/重复入口。
 
-**宿主限制：**这里只处理已经送达 Nova 的组合。Chrome 插件、系统、应用菜单可能先截走 Ctrl/Alt；不保证抢键优先级、左右 Alt/AltGr 的物理输入或所有应用的菜单行为。没有为此重写官方普通按键链，也没有把按键消费等同于 Windows 路由验收。
+**宿主限制：**这里只处理已经由TSF送达并成功注册的组合。Chrome插件、系统及应用菜单仍可能先截走Ctrl/Alt。TSF Preserved不是全局抢键；Ctrl+RightAlt按AltGr处理并透传。中文组词时配置含Alt会配对消费Alt按下/释放，Ctrl+Alt配置也可能消费裸Alt以覆盖Alt先按顺序。真实菜单和左右修饰键行为仍需宿主验收。普通四回调主体保持官方代码，前置定位路由有独立测试契约。
 
 ## 最小接入位置
 
@@ -34,14 +36,13 @@
 
 ## 本地验证（2026-12-08）
 
-- 官方普通输入保护：[run_official_tsf_input_test.py](<F:/DSH/WorkSpace/nova-upstream-locator/nova/tests/run_official_tsf_input_test.py>)锁定官方 key sink 指纹，并提取四个实际普通回调。VS2019 x64/x86 编译与运行通过：接受的 Test→Real、重复 Test、Real-only、长按重复、按下/释放，以及编辑更新模拟消息时间变化；ni 为 ni，不折叠真实 nn/nnn。
-- 独立定位核心：x64/x86 各 **273 checks / 0 failures**。
-- 官方 Alt 转换契约：x64/x86 各 **8 checks passed**，未修改转换器；这不是左右 Alt 的真实宿主验收。
-- 实际缓存 Rime DLL + 隔离用户目录：**34,641 checks / 0 failures**，五方案、各修饰键与定位模式、焦点生命周期；含 **40 组**定位后/翻页后 Space 整句提交，以及裸修饰键/按序组合的引擎状态检查。
-- 全拼隔音符边界已单独见红→绿：ni'ni 的 before 循环为 0→3→0，ni' 尾部保留零编码隔音符仍可定位；普通字母/空格后缀和非法 caret 端点反例继续拒绝。真实引擎也验证三种修饰键，生产仅收窄修正两个映射谓词。
-- Lua 补丁 Python **7 tests passed**，含 18 个歧义子用例、未知后续锚点失败不写入、幂等与 stale focus；生成数据连续执行结果 applied / already applied。
-- 含新设置的完整头文件在 x64/x86 下 /W4 /WX /Zs 通过，不实际读写本机注册表。
-- Bash 语法检查通过；未执行官方打包脚本或本机安装。原生文件保留官方 CRLF，按 cr-at-eol 空白规则检查通过。
+- 普通输入保护：[run_official_tsf_input_test.py](<F:/DSH/WorkSpace/nova-upstream-locator/nova/tests/run_official_tsf_input_test.py>)从官方基线提取四个普通回调；剥离定位路由入口并规范化唯一keyboardInput=true来源标记后，其他普通路径逐字相同。VS2019 x64/x86通过 ni、重复Test、Real-only、真实nn/nnn及keyup场景。
+- 混合派发：[run_letter_jump_tsf_test.py](<F:/DSH/WorkSpace/nova-upstream-locator/nova/tests/run_letter_jump_tsf_test.py>)提取真实四回调、路由函数、Preserved函数及策略；x64/x86覆盖 Test→Preserved→Real、Preserved→Test→Real、Test→Real→Preserved、Alt和Ctrl+Alt、失败注册透传、额外Shift拒绝、真实重复各派发一次、Alt授权变化后仍配对消费释放。移除授权条件的生成副本会按预期失败。
+- 注册/授权生命周期：[run_letter_jump_tsf_boundary_test.py](<F:/DSH/WorkSpace/nova-upstream-locator/nova/tests/run_letter_jump_tsf_boundary_test.py>)提取实际注册、注销、授权与物理修饰键生产方法；x64/x86验证仅当前修饰键26项、焦点/中文/ASCII/禁用/关闭/context门控、部分失败重试、旧manager清理、左右Ctrl/Alt、Shift/Win/AltGr及停用清理Alt状态。COM、键盘、IPC边界使用fake，不是TSF真实宿主测试。
+- 独立定位核心：x64/x86各 **273 checks / 0 failures**；官方Alt转换契约各 **8 checks passed**；Lua焦点脚本各 **7 tests passed**。
+- 真实缓存Rime引擎的既有定位回归为 **34,641 checks / 0 failures**，覆盖五方案、三模式、焦点和40组Space不变行为；它验证定位算法，不代表本轮新TSF路由。
+- 完整Nova构建尚未运行：本机只有VS2019/MSVC v142与Windows SDK 10.0.19041；官方流程要求VS2022/v143、SDK 10.0.22621、Boost和检出的librime/plum子模块，本仓库对应依赖缺失。为本主线派生提交新增[独立installer CI](<F:/DSH/WorkSpace/nova-upstream-locator/.github/workflows/nova-installer.yml>)，目标包版本为1.0.5.9-locator；CI尚未触发/验证。真实应用/菜单/物理键盘和用户profile未测试；不在本机注册IME。
+- 原生文件保留官方CRLF；git以cr-at-eol规则检查差异通过。
 
 引擎测试数据在本工作区 .cache/locator-data：沿用已核验的官方静态数据，三份 Lua 从官方1.0.5.5载体重新提取为原始字节后仅应用6处补丁。载体 SHA-256：a033aeab654f9dfddfb2ebe20b62a828ec4a8b8669943a1686f377d79202c66f。测试运行时 DLL SHA-256：c1cd5f58f670dc18807659ad8ff9e70be9e86fdd5de906ef21a82254c7365784。
 
@@ -55,6 +56,8 @@
 
 ~~~bat
 python -B -I nova/tests/run_official_tsf_input_test.py
+python -B -I nova/tests/run_letter_jump_tsf_test.py
+python -B -I nova/tests/run_letter_jump_tsf_boundary_test.py
 call nova\tests\run_letter_jump.bat
 python -B -I nova/tests/run_letter_focus_tests.py
 rem shared-data/user/runtime 都显式指定；user 必须为不存在的新目录
