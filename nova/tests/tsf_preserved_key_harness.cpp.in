@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <set>
 #include <map>
+#include <vector>
 
 #ifdef NDEBUG
 #error This harness requires assertions enabled.
@@ -95,7 +96,7 @@ namespace nova {
 DWORD modifier = 4;
 DWORD letter_jump_modifier() { return modifier; }
 }
-namespace ibus { constexpr DWORD LOCK_MASK = 2; }
+namespace ibus { constexpr DWORD LOCK_MASK = 2, RELEASE_MASK = 1u << 14; }
 namespace weasel {
 struct KeyEvent { UINT keycode; DWORD mask; KeyEvent(UINT k, DWORD m) : keycode(k), mask(m) {} };
 struct Status { bool composing = false, ascii_mode = false; };
@@ -104,7 +105,10 @@ struct Client {
   unsigned calls = 0;
   BOOL accepted = TRUE;
   weasel::KeyEvent last{0, 0};
-  BOOL ProcessKeyEvent(const weasel::KeyEvent& key) { ++calls; last = key; return accepted; }
+  std::vector<weasel::KeyEvent> keys;
+  BOOL ProcessKeyEvent(const weasel::KeyEvent& key) {
+    ++calls; last = key; keys.push_back(key); return accepted;
+  }
   void FocusIn() {}
   void FocusOut() {}
   void ClearComposition() {}
@@ -121,6 +125,7 @@ class WeaselTSF {
   bool _keyEventFocused = false, _preservedKeyActive = false;
   bool open = true, connected = true, compositionPointer = false;
   unsigned _preservedKeyAvailableCount = 0, updates = 0;
+  LONG messageTimeAdvanceOnUpdate = 0;
   bool _preservedKeysRegistered[3][26] = {};
   com_ptr<ITfKeystrokeMgr> _pPreservedKeyMgr;
   com_ptr<ITfThreadMgr> _pThreadMgr;
@@ -136,10 +141,18 @@ class WeaselTSF {
   bool _EnsureServerConnected() { return connected; }
   BOOL _IsComposing() { return compositionPointer; }
   void _EndComposition(com_ptr<ITfContext>, bool) { compositionPointer = false; }
-  void _ProcessKeyEvent(WPARAM, LPARAM, BOOL* eaten) {
-    *eaten = m_client.ProcessKeyEvent(weasel::KeyEvent('a', 0));
+  void _ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* eaten) {
+    // Boundary fake only: identify ASCII letters and releases, never deduplicate.
+    const UINT vkey = static_cast<UINT>(wParam);
+    const UINT keycode = vkey >= 'A' && vkey <= 'Z' ? vkey + ('a' - 'A') : vkey;
+    const DWORD mask = (lParam & LPARAM(0x80000000u)) ? ibus::RELEASE_MASK : 0;
+    *eaten = m_client.ProcessKeyEvent(weasel::KeyEvent(keycode, mask));
   }
-  void _UpdateComposition(com_ptr<ITfContext> context) { ++updates; _pEditSessionContext = context; }
+  void _UpdateComposition(com_ptr<ITfContext> context) {
+    ++updates; _pEditSessionContext = context;
+    // Model a nested message pump changing GetMessageTime during the Test callback.
+    fakeMessageTime += messageTimeAdvanceOnUpdate;
+  }
   void _ResetKeyEventPending();
   void _HandleKeyEvent(ITfContext*, WPARAM, LPARAM, BOOL*, bool, bool);
   BOOL _InitPreservedKey();
@@ -262,7 +275,64 @@ void failure_tests() {
   assert(f.tsf._preservedKeyActive);
   ++fakeMessageTime; assert(f.preserved(nullptr, 1)); // Recovery cannot stay permanently inactive.
 }
+void message_pump_sequence_tests() {
+  for (BOOL accepted : {TRUE, FALSE}) {
+    Fixture f; f.tsf.m_client.accepted = accepted;
+    f.tsf.messageTimeAdvanceOnUpdate = 7;
+    BOOL eaten = !accepted;
+    for (WPARAM key : {WPARAM('N'), WPARAM('I')}) {
+      f.tsf.OnTestKeyDown(&f.a, key, 1, &eaten); assert(eaten == accepted);
+      f.tsf.OnKeyDown(&f.a, key, 1, &eaten); assert(eaten == accepted);
+    }
+    std::fprintf(stderr, "ni model: calls=%u, keys=", f.tsf.m_client.calls);
+    for (const auto& key : f.tsf.m_client.keys) std::fputc(static_cast<int>(key.keycode), stderr);
+    std::fputc('\n', stderr);
+    assert(f.tsf.m_client.calls == 2 && f.tsf.m_client.keys.size() == 2);
+    assert(f.tsf.m_client.keys[0].keycode == 'n' && f.tsf.m_client.keys[0].mask == 0);
+    assert(f.tsf.m_client.keys[1].keycode == 'i' && f.tsf.m_client.keys[1].mask == 0);
+  }
+  for (bool keyUp : {false, true}) {
+    const auto test = keyUp ? &WeaselTSF::OnTestKeyUp : &WeaselTSF::OnTestKeyDown;
+    const auto real = keyUp ? &WeaselTSF::OnKeyUp : &WeaselTSF::OnKeyDown;
+    const LPARAM lparam = keyUp ? LPARAM(0x80000001u) : 1;
+    for (BOOL accepted : {TRUE, FALSE}) {
+      Fixture f; f.tsf.m_client.accepted = accepted;
+      f.tsf.messageTimeAdvanceOnUpdate = 7;
+      const LONG beforeTest = fakeMessageTime;
+      BOOL eaten = !accepted;
+      (f.tsf.*test)(&f.a, 'N', lparam, &eaten); assert(eaten == accepted);
+      assert(fakeMessageTime == beforeTest + 7 && f.tsf.updates == 1);
+      f.tsf.m_client.accepted = !accepted; // Real must reuse the original result.
+      eaten = !accepted;
+      (f.tsf.*real)(&f.a, 'N', lparam, &eaten); assert(eaten == accepted);
+      assert(f.tsf.m_client.calls == 1 && f.tsf.updates == 1);
+      assert(f.tsf.m_client.keys.size() == 1 && f.tsf.m_client.keys[0].keycode == 'n');
+      assert(f.tsf.m_client.keys[0].mask == (keyUp ? ibus::RELEASE_MASK : 0));
+    }
+    { Fixture f; BOOL eaten;
+      (f.tsf.*test)(&f.a, 'N', lparam, &eaten);
+      ++fakeMessageTime;
+      (f.tsf.*test)(&f.a, 'N', lparam, &eaten); // Different-time Test-only events are distinct.
+      assert(f.tsf.m_client.calls == 2);
+    }
+  }
+  { Fixture f; BOOL eaten;
+    f.tsf.messageTimeAdvanceOnUpdate = 7;
+    for (unsigned press = 0; press < 2; ++press) {
+      f.tsf.OnTestKeyDown(&f.a, 'N', 1, &eaten);
+      f.tsf.OnKeyDown(&f.a, 'N', 1, &eaten);
+      f.tsf.OnTestKeyUp(&f.a, 'N', LPARAM(0x80000001u), &eaten);
+      f.tsf.OnKeyUp(&f.a, 'N', LPARAM(0x80000001u), &eaten);
+    }
+    assert(f.tsf.m_client.calls == 4 && f.tsf.m_client.keys.size() == 4);
+    for (unsigned index = 0; index < 4; ++index) {
+      assert(f.tsf.m_client.keys[index].keycode == 'n');
+      assert(f.tsf.m_client.keys[index].mask == (index % 2 ? ibus::RELEASE_MASK : 0));
+    }
+  }
+}
 void sequence_tests() {
+  message_pump_sequence_tests();
   for (BOOL accepted : {TRUE, FALSE}) {
     Fixture f; f.composing(); f.tsf.m_client.accepted = accepted;
     BOOL eaten = !accepted;
@@ -302,18 +372,24 @@ void sequence_tests() {
     assert(!f.tsf._fTestKeyDownPending && !f.tsf._fTestKeyUpPending);
     assert(!f.tsf._testKeyDown.context && !f.tsf._testKeyUp.context);
   }
-  for (unsigned mismatch = 0; mismatch < 4; ++mismatch) {
-    Fixture f; f.composing(); BOOL eaten;
-    f.tsf.OnTestKeyDown(&f.a, 'A', 1, &eaten);
-    if (mismatch == 3) ++fakeMessageTime;
-    f.tsf.OnKeyDown(mismatch == 0 ? &f.b : &f.a,
-                   mismatch == 1 ? 'B' : 'A', mismatch == 2 ? 2 : 1, &eaten);
-    assert(f.tsf.m_client.calls == 2);
-  }
-  { Fixture f; f.composing(); BOOL eaten;
-    f.tsf.OnKeyDown(&f.a, 'A', 1, &eaten);
-    f.tsf.OnKeyDown(&f.a, 'A', 1, &eaten); // Same tick, distinct real events.
-    assert(f.tsf.m_client.calls == 2);
+  for (bool keyUp : {false, true}) {
+    const auto test = keyUp ? &WeaselTSF::OnTestKeyUp : &WeaselTSF::OnTestKeyDown;
+    const auto real = keyUp ? &WeaselTSF::OnKeyUp : &WeaselTSF::OnKeyDown;
+    const LPARAM lparam = keyUp ? LPARAM(0x80000001u) : 1;
+    for (unsigned mismatch = 0; mismatch < 4; ++mismatch) {
+      Fixture f; f.composing(); BOOL eaten;
+      (f.tsf.*test)(&f.a, 'A', lparam, &eaten);
+      if (mismatch == 3) ++fakeMessageTime;
+      (f.tsf.*real)(mismatch == 0 ? &f.b : &f.a,
+                   mismatch == 1 ? 'B' : 'A', mismatch == 2 ? lparam + 1 : lparam, &eaten);
+      // A changed global message time alone does not make Test -> Real a new key.
+      assert(f.tsf.m_client.calls == (mismatch == 3 ? 1u : 2u));
+    }
+    { Fixture f; f.composing(); BOOL eaten;
+      (f.tsf.*real)(&f.a, 'A', lparam, &eaten);
+      (f.tsf.*real)(&f.a, 'A', lparam, &eaten); // Same tick, distinct real events.
+      assert(f.tsf.m_client.calls == 2);
+    }
   }
 }
 void guard_tests() {

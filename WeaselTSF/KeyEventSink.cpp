@@ -234,9 +234,10 @@ void WeaselTSF::_HandleKeyEvent(ITfContext* pContext, WPARAM wParam,
   auto& pending = keyUp ? _testKeyUp : _testKeyDown;
   const BOOL valid = keyUp ? _fTestKeyUpPending : _fTestKeyDownPending;
   const LONG messageTime = GetMessageTime();
+  // An edit session can pump messages between Test and Real; only repeated Tests share a timestamp.
   if (valid && !pending.realSeen && pending.context == pContext &&
       pending.vkey == wParam &&
-      pending.messageTime == messageTime &&
+      (!test || pending.messageTime == messageTime) &&
       (!pending.hasLParam || pending.lparam == lParam)) {
     pending.lparam = lParam;
     pending.hasLParam = true;

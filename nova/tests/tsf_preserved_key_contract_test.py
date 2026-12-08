@@ -147,9 +147,11 @@ class PreservedKeySourceContracts(unittest.TestCase):
     def test_matching_pending_is_shared_by_normal_and_preserved_paths(self):
         ordinary = self.body("_HandleKeyEvent")
         for token in ("pending.context == pContext", "pending.vkey == wParam",
-                      "pending.messageTime == messageTime", "pending.lparam == lParam",
-                      "*pfEaten = pending.eaten", "pending.realSeen"):
+                      "pending.lparam == lParam", "*pfEaten = pending.eaten",
+                      "!pending.realSeen", "pending.realSeen = !test"):
             self.assertIn(token, ordinary)
+        self.assertRegex(ordinary, r"\(!test\s*\|\|\s*pending\.messageTime\s*==\s*messageTime\)",
+                         "Real must consume its pending Test even after an edit-session message pump")
         preserved = self.body("OnPreservedKey")
         for token in ("_testKeyDown.context == pContext", "_testKeyDown.vkey == vkey",
                       "_testKeyDown.messageTime == messageTime", "_testKeyDown.eaten"):
