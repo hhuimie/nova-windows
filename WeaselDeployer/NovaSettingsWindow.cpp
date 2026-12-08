@@ -41,6 +41,8 @@ enum : int {
   IDC_INLINE = 170,
   IDC_CAPS_SHIFT = 171,
   IDC_OVERVIEW_MODE = 172,
+  IDC_LETTER_JUMP_MODIFIER = 173,
+  IDC_LETTER_JUMP_MODE = 174,
   IDC_PLUGIN_LIST = 180,
   IDC_PLUGIN_IMPORT = 181,
   IDC_DELETE = 182,
@@ -82,6 +84,7 @@ struct Window {
 
   HWND toggles[6] = {};
   HWND inline_candidate = NULL, caps_shift = NULL, overview_mode = NULL;
+  HWND letter_jump_modifier = NULL, letter_jump_mode = NULL;
 
   // 插件页
   HWND list = NULL, details = NULL, problems = NULL;
@@ -627,6 +630,29 @@ constexpr OverviewModeOption kOverviewModes[] = {
     {L"off", L"关闭"},
 };
 
+struct LetterJumpModifierOption {
+  DWORD mask;
+  const wchar_t* label;
+};
+
+constexpr LetterJumpModifierOption kLetterJumpModifiers[] = {
+    {4, L"Ctrl（默认）"},
+    {8, L"Alt"},
+    {12, L"Ctrl+Alt"},
+    {0, L"关闭"},
+};
+
+struct LetterJumpModeOption {
+  DWORD mode;
+  const wchar_t* label;
+};
+
+constexpr LetterJumpModeOption kLetterJumpModes[] = {
+    {0, L"任意字母"},
+    {1, L"音节首字母 → 音节前（默认）"},
+    {2, L"音节首字母 → 整个音节后"},
+};
+
 void sync_options() {
   for (size_t i = 0; i < std::size(g->toggles); ++i)
     Button_SetCheck(g->toggles[i], nova::toggle(nova::kToggles[i])
@@ -646,6 +672,20 @@ void sync_options() {
     }
   }
   ComboBox_SetCurSel(g->overview_mode, ov_sel);
+  const DWORD modifier = nova::letter_jump_modifier();
+  for (int i = 0; i < (int)std::size(kLetterJumpModifiers); ++i) {
+    if (modifier == kLetterJumpModifiers[i].mask) {
+      ComboBox_SetCurSel(g->letter_jump_modifier, i);
+      break;
+    }
+  }
+  const DWORD mode = nova::letter_jump_mode();
+  for (int i = 0; i < (int)std::size(kLetterJumpModes); ++i) {
+    if (mode == kLetterJumpModes[i].mode) {
+      ComboBox_SetCurSel(g->letter_jump_mode, i);
+      break;
+    }
+  }
 }
 
 void build() {
@@ -749,6 +789,31 @@ void build() {
     ComboBox_AddString(g->overview_mode, m.label);
   y += 30;
   label(kOptionsPage, L"中英切换：单按 Shift。", x, y, wd, 20);
+
+  y += 32;
+  label(kOptionsPage, L"字母定位", x, y, wd, 20, true);
+  y += 26;
+  label(kOptionsPage, L"修饰键：", x, y + 3, 90, 20);
+  g->letter_jump_modifier =
+      add(kOptionsPage, WC_COMBOBOXW, L"",
+          CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, x + 96, y, 300, 140,
+          IDC_LETTER_JUMP_MODIFIER);
+  for (const auto& m : kLetterJumpModifiers)
+    ComboBox_AddString(g->letter_jump_modifier, m.label);
+  y += 34;
+  label(kOptionsPage, L"定位方式：", x, y + 3, 90, 20);
+  g->letter_jump_mode =
+      add(kOptionsPage, WC_COMBOBOXW, L"",
+          CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, x + 96, y, 300, 120,
+          IDC_LETTER_JUMP_MODE);
+  for (const auto& m : kLetterJumpModes)
+    ComboBox_AddString(g->letter_jump_mode, m.label);
+  y += 34;
+  label(kOptionsPage,
+        L"未上屏时按修饰键 + 字母定位；重复按同一字母向右循环。\n"
+        L"定位不上屏，仍用数字选字；空格沿用整句上屏。\n"
+        L"应用可能先截走组合键；有冲突可更换修饰键或关闭。",
+        x, y, wd, 64);
 
   // 外观：主题选择和编辑器，见 NovaThemeUI.cpp。
   nova_theme_ui::Fonts fonts;
@@ -875,6 +940,26 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int sel = ComboBox_GetCurSel(g->overview_mode);
         if (sel >= 0 && sel < (int)std::size(kOverviewModes)) {
           nova::set_overview_mode(kOverviewModes[sel].id);
+          notify_server();
+        }
+        return 0;
+      }
+      if (id == IDC_LETTER_JUMP_MODIFIER) {
+        if (HIWORD(wp) != CBN_SELCHANGE)
+          break;
+        const int sel = ComboBox_GetCurSel(g->letter_jump_modifier);
+        if (sel >= 0 && sel < (int)std::size(kLetterJumpModifiers)) {
+          nova::set_letter_jump_modifier(kLetterJumpModifiers[sel].mask);
+          notify_server();
+        }
+        return 0;
+      }
+      if (id == IDC_LETTER_JUMP_MODE) {
+        if (HIWORD(wp) != CBN_SELCHANGE)
+          break;
+        const int sel = ComboBox_GetCurSel(g->letter_jump_mode);
+        if (sel >= 0 && sel < (int)std::size(kLetterJumpModes)) {
+          nova::set_letter_jump_mode(kLetterJumpModes[sel].mode);
           notify_server();
         }
         return 0;
