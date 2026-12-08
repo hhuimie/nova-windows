@@ -29,7 +29,7 @@
 
 ## 安装
 
-本 fork 的 `Nova fork installer` 工作流会从当前分支编译 `1.0.5.7-custom` 安装包，包含可配置的字母定位和 [issue #25](https://github.com/nova-ime/nova-windows/issues/25) 的 Windows 文件名修复。产物、SHA256 校验和及源码来源清单可在 [Actions](https://github.com/hhuimie/nova-windows/actions/workflows/nova-installer.yml) 下载。它是 fork 构建，并非上游官方发行。
+本 fork 的 `Nova fork installer` 工作流会从当前分支编译 `1.0.5.8-custom` 安装包，包含可配置的字母定位和 [issue #25](https://github.com/nova-ime/nova-windows/issues/25) 的 Windows 文件名修复。产物、SHA256 校验和及源码来源清单可在 [Actions](https://github.com/hhuimie/nova-windows/actions/workflows/nova-installer.yml) 下载。它是 fork 构建，并非上游官方发行。
 
 `aux.tsv` 命中 Windows 保留设备名 `AUX`，1.0.5.5 会在首次安装提取辅助码插件时失败。本 fork 在 Windows 上保存为 `_aux.tsv`，插件清单仍使用原逻辑名与哈希；读取、导入和辅助码词库生成统一使用该映射。
 
