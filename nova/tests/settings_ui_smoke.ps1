@@ -115,7 +115,10 @@ function Open-Settings {
     }
     foreach ($control in $visible) { Assert-InClient $window $control }
     $combos = @($visible | Where-Object { [NovaSettingsSmoke]::Class($_) -eq 'ComboBox' })
-    Assert-True ($combos.Count -eq 2) 'Expected exactly two visible dropdowns.'
+    $modifierCombo = [NovaSettingsSmoke]::GetDlgItem($window, 173)
+    $modeCombo = [NovaSettingsSmoke]::GetDlgItem($window, 174)
+    Assert-True ($combos.Count -eq 3) 'Expected overview plus two locator dropdowns.'
+    Assert-True ($combos -contains $modifierCombo -and $combos -contains $modeCombo) 'Both locator dropdowns must be visible.'
     return $window
 }
 function Close-Settings([IntPtr]$Window) {
