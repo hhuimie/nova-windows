@@ -106,11 +106,9 @@ function Open-Settings {
     $tab = [NovaSettingsSmoke]::GetDlgItem($window, 100)
     Assert-True ([NovaSettingsSmoke]::Send($tab, 0x130B, 0, 0) -eq 0) 'Default page changed unexpectedly.'
     [void][NovaSettingsSmoke]::SetFocus($tab)
-    foreach ($i in 1..2) {
-        [void][NovaSettingsSmoke]::Send($tab, 0x100, 0x27, 0)
-        [void][NovaSettingsSmoke]::Send($tab, 0x101, 0x27, 0)
-    }
-    Assert-True ([NovaSettingsSmoke]::Send($tab, 0x130B, 0, 0) -eq 2) 'Tab navigation did not select letter settings.'
+    [void][NovaSettingsSmoke]::Send($tab, 0x100, 0x27, 0)
+    [void][NovaSettingsSmoke]::Send($tab, 0x101, 0x27, 0)
+    Assert-True ([NovaSettingsSmoke]::Send($tab, 0x130B, 0, 0) -eq 1) 'Tab navigation did not select letter settings.'
     $visible = @([NovaSettingsSmoke]::Children($window) | Where-Object { [NovaSettingsSmoke]::IsWindowVisible($_) })
     foreach ($text in @('字母定位', '修饰键：', '定位方式：')) {
         Assert-True (@($visible | Where-Object { [NovaSettingsSmoke]::Text($_) -eq $text }).Count -eq 1) "Missing visible label: $text"
