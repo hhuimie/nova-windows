@@ -314,6 +314,14 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
   if (m_disabled)
     return FALSE;
   RimeSessionId session_id = to_session_id(ipc_id);
+  if (nova::ConsumeConfiguredAltKey(rime_api, session_id, keyEvent.keycode,
+                                    keyEvent.mask, nova::letter_jump_modifier(),
+                                    m_nova_alt_menu_key_down)) {
+    _Respond(ipc_id, eat);
+    _UpdateUI(ipc_id);
+    m_active_session = ipc_id;
+    return TRUE;
+  }
   if (m_nova_dirty.exchange(false)) {
     for (const auto& pair : m_session_status_map)
       if (pair.second.session_id)
@@ -518,6 +526,7 @@ void RimeWithWeaselHandler::FocusOut(DWORD param, WeaselSessionId ipc_id) {
   DLOG(INFO) << "Focus out: ipc_id = " << ipc_id;
   m_nova_lshift_time = 0;
   m_nova_lshift_used = false;
+  m_nova_alt_menu_key_down = false;
   if (m_ui)
     m_ui->Hide();
   m_active_session = 0;

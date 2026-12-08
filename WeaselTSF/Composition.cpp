@@ -437,7 +437,10 @@ STDMETHODIMP WeaselTSF::OnCompositionTerminated(TfEditCookie ecWrite,
 }
 
 void WeaselTSF::_AbortComposition(bool clear) {
+  _ResetKeyEventPending();
   m_client.ClearComposition();
+  _status.composing = false;
+  _SyncPreservedKey();
   if (_IsComposing()) {
     _EndComposition(_pEditSessionContext, clear);
   } else {

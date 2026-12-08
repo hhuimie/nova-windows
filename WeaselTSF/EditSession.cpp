@@ -13,6 +13,8 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
 
   bool ok = m_client.GetResponseData(std::ref(parser));
 
+  if (ok)
+    _SyncPreservedKey();
   _UpdateLanguageBar(_status);
 
   bool compositionEnded = false;

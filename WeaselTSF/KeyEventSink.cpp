@@ -6,10 +6,35 @@
 #include "ResponseParser.h"
 #include <NovaOptions.h>
 #include <resource.h>
+#include <array>
 
 static weasel::KeyEvent prevKeyEvent;
 static BOOL prevfEaten = FALSE;
 static int keyCountToSimulate = 0;
+
+constexpr auto MakePreservedKeyGuids() {
+  std::array<std::array<GUID, 26>, 3> guids{};
+  for (unsigned modifier = 0; modifier < 3; ++modifier) {
+    for (unsigned letter = 0; letter < 26; ++letter) {
+      const unsigned index = modifier * 26 + letter;
+      guids[modifier][letter] = {0x8e4e0000u + index, 0x9d3b, 0x4c15,
+                                 {0xa3, 0x71, 0x29, 0xe0, 0x74, 0xbc, 0x51, 0x02}};
+    }
+  }
+  return guids;
+}
+
+static constexpr auto kPreservedKeyGuids = MakePreservedKeyGuids();
+static const DWORD kLetterJumpModifiers[] = {4, 8, 12};
+
+static DWORD PreservedKeyModifiers(DWORD modifier) {
+  switch (modifier) {
+    case 4: return TF_MOD_CONTROL;
+    case 8: return TF_MOD_ALT;
+    case 12: return TF_MOD_CONTROL | TF_MOD_ALT;
+    default: return 0;
+  }
+}
 
 // Nova (nova-macos#27): with Caps Lock on, a single tap of Shift turns Caps
 // Lock off and switches back to Chinese. The decision is nova::CapsShiftTap
@@ -132,6 +157,15 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     /* Unknown key event */
     *pfEaten = FALSE;
   } else {
+    const bool alt_key = ke.keycode == ibus::Alt_L || ke.keycode == ibus::Alt_R;
+    if (alt_key) {
+      // Let the IME decide whether this Alt press belongs to the selected locator chord.
+      // An unselected Alt keeps its normal host-menu behavior.
+      *pfEaten = (BOOL)m_client.ProcessKeyEvent(ke);
+      prevfEaten = *pfEaten;
+      prevKeyEvent = ke;
+      return;
+    }
     // cheet key code when vertical auto reverse happened, swap up and down
     if (_cand->GetIsReposition()) {
       if (ke.keycode == ibus::Up)
@@ -169,93 +203,151 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
 }
 
 STDMETHODIMP WeaselTSF::OnSetFocus(BOOL fForeground) {
+  _keyEventFocused = !!fForeground;
+  _ResetKeyEventPending();
   if (fForeground)
     m_client.FocusIn();
   else {
     m_client.FocusOut();
     _AbortComposition();
   }
-
+  _SyncPreservedKey();
   return S_OK;
 }
 
-/* Some apps sends strange OnTestKeyDown/OnKeyDown combinations:
- *  Some sends OnKeyDown() only. (QQ2012)
- *  Some sends multiple OnTestKeyDown() for a single key event. (MS WORD 2010
- * x64)
- *
- * We assume every key event will eventually cause a OnKeyDown() call.
- * We use _fTestKeyDownPending to omit multiple OnTestKeyDown() calls,
- *  and for OnKeyDown() to check if the key has already been sent to the server.
- */
+void WeaselTSF::_ResetKeyEventPending() {
+  _fTestKeyDownPending = _fTestKeyUpPending = FALSE;
+  _testKeyDown.context = nullptr;
+  _testKeyUp.context = nullptr;
+}
+
+// TSF can deliver test, real and preserved callbacks for one key message.
+// Keep both accepted and declined results, scoped to that message and context.
+void WeaselTSF::_HandleKeyEvent(ITfContext* pContext, WPARAM wParam,
+                                LPARAM lParam, BOOL* pfEaten,
+                                bool keyUp, bool test) {
+  *pfEaten = FALSE;
+  if (!pContext) {
+    _ResetKeyEventPending();
+    return;
+  }
+  auto& pending = keyUp ? _testKeyUp : _testKeyDown;
+  const BOOL valid = keyUp ? _fTestKeyUpPending : _fTestKeyDownPending;
+  const LONG messageTime = GetMessageTime();
+  if (valid && !pending.realSeen && pending.context == pContext &&
+      pending.vkey == wParam &&
+      pending.messageTime == messageTime &&
+      (!pending.hasLParam || pending.lparam == lParam)) {
+    pending.lparam = lParam;
+    pending.hasLParam = true;
+    pending.realSeen = !test;
+    *pfEaten = pending.eaten;
+    return;
+  }
+  _ResetKeyEventPending();
+  _keyEventFocused = true;
+  _SyncPreservedKey();
+  _ProcessKeyEvent(wParam, lParam, pfEaten);
+  pending.context = pContext;
+  pending.vkey = wParam;
+  pending.lparam = lParam;
+  pending.messageTime = messageTime;
+  pending.hasLParam = true;
+  pending.realSeen = !test;
+  pending.preservedSeen = false;
+  pending.eaten = *pfEaten;
+  (keyUp ? _fTestKeyUpPending : _fTestKeyDownPending) = TRUE;
+  if (!keyUp || test || !_async_edit)
+    _UpdateComposition(pContext);
+}
 
 STDMETHODIMP WeaselTSF::OnTestKeyDown(ITfContext* pContext,
-                                      WPARAM wParam,
-                                      LPARAM lParam,
-                                      BOOL* pfEaten) {
-  _fTestKeyUpPending = FALSE;
-  if (_fTestKeyDownPending) {
-    *pfEaten = TRUE;
-    return S_OK;
-  }
-  _ProcessKeyEvent(wParam, lParam, pfEaten);
-  _UpdateComposition(pContext);
-  if (*pfEaten)
-    _fTestKeyDownPending = TRUE;
+                                       WPARAM wParam,
+                                       LPARAM lParam,
+                                       BOOL* pfEaten) {
+  _HandleKeyEvent(pContext, wParam, lParam, pfEaten, false, true);
   return S_OK;
 }
 
 STDMETHODIMP WeaselTSF::OnKeyDown(ITfContext* pContext,
-                                  WPARAM wParam,
-                                  LPARAM lParam,
-                                  BOOL* pfEaten) {
-  _fTestKeyUpPending = FALSE;
-  if (_fTestKeyDownPending) {
-    _fTestKeyDownPending = FALSE;
-    *pfEaten = TRUE;
-  } else {
-    _ProcessKeyEvent(wParam, lParam, pfEaten);
-    _UpdateComposition(pContext);
-  }
+                                   WPARAM wParam,
+                                   LPARAM lParam,
+                                   BOOL* pfEaten) {
+  _HandleKeyEvent(pContext, wParam, lParam, pfEaten, false, false);
   return S_OK;
 }
 
 STDMETHODIMP WeaselTSF::OnTestKeyUp(ITfContext* pContext,
-                                    WPARAM wParam,
-                                    LPARAM lParam,
-                                    BOOL* pfEaten) {
-  _fTestKeyDownPending = FALSE;
-  if (_fTestKeyUpPending) {
-    *pfEaten = TRUE;
-    return S_OK;
-  }
-  _ProcessKeyEvent(wParam, lParam, pfEaten);
-  _UpdateComposition(pContext);
-  if (*pfEaten)
-    _fTestKeyUpPending = TRUE;
+                                     WPARAM wParam,
+                                     LPARAM lParam,
+                                     BOOL* pfEaten) {
+  _HandleKeyEvent(pContext, wParam, lParam, pfEaten, true, true);
   return S_OK;
 }
 
 STDMETHODIMP WeaselTSF::OnKeyUp(ITfContext* pContext,
-                                WPARAM wParam,
-                                LPARAM lParam,
-                                BOOL* pfEaten) {
-  _fTestKeyDownPending = FALSE;
-  if (_fTestKeyUpPending) {
-    _fTestKeyUpPending = FALSE;
-    *pfEaten = TRUE;
-  } else {
-    _ProcessKeyEvent(wParam, lParam, pfEaten);
-    if (!_async_edit)
-      _UpdateComposition(pContext);
-  }
+                                 WPARAM wParam,
+                                 LPARAM lParam,
+                                 BOOL* pfEaten) {
+  _HandleKeyEvent(pContext, wParam, lParam, pfEaten, true, false);
   return S_OK;
 }
 
 STDMETHODIMP WeaselTSF::OnPreservedKey(ITfContext* pContext,
-                                       REFGUID rguid,
-                                       BOOL* pfEaten) {
+                                        REFGUID rguid,
+                                        BOOL* pfEaten) {
   *pfEaten = FALSE;
+  if (!pContext)
+    return S_OK;
+  for (unsigned modifier = 0; modifier < 3; ++modifier) {
+    for (unsigned letter = 0; letter < 26; ++letter) {
+      if (!IsEqualGUID(rguid, kPreservedKeyGuids[modifier][letter]))
+        continue;
+      const WPARAM vkey = static_cast<UINT>('A' + letter);
+      const LONG messageTime = GetMessageTime();
+      // Reuse the ordinary path even if that event has ended composition.
+      if (_fTestKeyDownPending && !_testKeyDown.preservedSeen &&
+          _testKeyDown.context == pContext &&
+          _testKeyDown.vkey == vkey && _testKeyDown.messageTime == messageTime) {
+        _testKeyDown.preservedSeen = true;
+        *pfEaten = _testKeyDown.eaten;
+        return S_OK;
+      }
+      if (!_preservedKeyActive || !_keyEventFocused ||
+          pContext != _pEditSessionContext || !_EnsureServerConnected())
+        return S_OK;
+      if (!_SyncPreservedKey())
+        return S_OK;
+      BYTE keyState[256] = {};
+      if (!_preservedKeyActive || !_keyEventFocused ||
+          !_preservedKeysRegistered[modifier][letter] ||
+          pContext != _pEditSessionContext || !_status.composing ||
+          _status.ascii_mode || !_IsKeyboardOpen() || _IsKeyboardDisabled() ||
+          nova::letter_jump_modifier() != kLetterJumpModifiers[modifier] ||
+          !GetKeyboardState(keyState))
+        return S_OK;
+      const bool control = (keyState[VK_CONTROL] & 0x80) != 0;
+      const bool alt = (keyState[VK_MENU] & 0x80) != 0;
+      const DWORD actual = (control ? 4u : 0u) | (alt ? 8u : 0u);
+      if (actual != kLetterJumpModifiers[modifier] ||
+          ((keyState[VK_SHIFT] | keyState[VK_LWIN] | keyState[VK_RWIN]) & 0x80))
+        return S_OK;
+      _ResetKeyEventPending();
+      weasel::KeyEvent key(static_cast<UINT>('a' + letter), actual |
+          ((keyState[VK_CAPITAL] & 0x01) ? ibus::LOCK_MASK : 0));
+      *pfEaten = (BOOL)m_client.ProcessKeyEvent(key);
+      _testKeyDown.context = pContext;
+      _testKeyDown.vkey = vkey;
+      _testKeyDown.messageTime = messageTime;
+      _testKeyDown.hasLParam = false;
+      _testKeyDown.realSeen = false;
+      _testKeyDown.preservedSeen = true;
+      _testKeyDown.eaten = *pfEaten;
+      _fTestKeyDownPending = TRUE;
+      _UpdateComposition(pContext);
+      return S_OK;
+    }
+  }
   return S_OK;
 }
 
@@ -282,26 +374,74 @@ void WeaselTSF::_UninitKeyEventSink() {
 }
 
 BOOL WeaselTSF::_InitPreservedKey() {
+  // Do not lose ownership of a key whose previous UnpreserveKey failed.
+  _UninitPreservedKey();
+  if (_preservedKeyAvailableCount)
+    return FALSE;
+  if (_pThreadMgr && SUCCEEDED(_pThreadMgr->QueryInterface(&_pPreservedKeyMgr))) {
+    _preservedKeyActive = true;
+    _SyncPreservedKey();
+  }
   return TRUE;
-#if 0
-	com_ptr<ITfKeystrokeMgr> pKeystrokeMgr;
-	if (_pThreadMgr->QueryInterface(pKeystrokeMgr.GetAddressOf()) != S_OK)
-	{
-		return FALSE;
-	}
-	TF_PRESERVEDKEY preservedKeyImeMode;
-
-	/* Define SHIFT ONLY for now */
-	preservedKeyImeMode.uVKey = VK_SHIFT;
-	preservedKeyImeMode.uModifiers = TF_MOD_ON_KEYUP;
-
-	auto hr = pKeystrokeMgr->PreserveKey(
-		_tfClientId,
-		GUID_IME_MODE_PRESERVED_KEY,
-		&preservedKeyImeMode, L"", 0);
-	
-	return SUCCEEDED(hr);
-#endif
 }
 
-void WeaselTSF::_UninitPreservedKey() {}
+bool WeaselTSF::_SyncPreservedKey() {
+  if (!_preservedKeyActive || !_pThreadMgr)
+    return false;
+  DWORD modifier = 0;
+  com_ptr<ITfDocumentMgr> document;
+  com_ptr<ITfContext> context;
+  if (_keyEventFocused && _status.composing && !_status.ascii_mode &&
+      _IsKeyboardOpen() && !_IsKeyboardDisabled() &&
+      SUCCEEDED(_pThreadMgr->GetFocus(&document)) && document &&
+      SUCCEEDED(document->GetTop(&context)) && context &&
+      context == _pEditSessionContext) {
+    modifier = nova::letter_jump_modifier();
+  }
+  // shortcut: settings notify only the server; re-read on the next TSF event.
+  // Add a UI-thread notification hook before promising immediate hot switching.
+  _SetPreservedKeyRegistration(modifier);
+  return modifier != 0;
+}
+
+void WeaselTSF::_SetPreservedKeyRegistration(DWORD selectedModifier) {
+  if (!_pPreservedKeyMgr)
+    return;
+  for (unsigned modifier = 0; modifier < 3; ++modifier) {
+    const bool wanted = selectedModifier == kLetterJumpModifiers[modifier];
+    for (unsigned letter = 0; letter < 26; ++letter) {
+      bool& registered = _preservedKeysRegistered[modifier][letter];
+      if (registered == wanted)
+        continue;
+      TF_PRESERVEDKEY key = {};
+      key.uVKey = static_cast<UINT>('A' + letter);
+      key.uModifiers = PreservedKeyModifiers(kLetterJumpModifiers[modifier]);
+      const HRESULT hr = wanted
+          ? _pPreservedKeyMgr->PreserveKey(
+                _tfClientId, kPreservedKeyGuids[modifier][letter], &key, L"", 0)
+          : _pPreservedKeyMgr->UnpreserveKey(
+                kPreservedKeyGuids[modifier][letter], &key);
+      if (SUCCEEDED(hr) || (!wanted && hr == CONNECT_E_NOCONNECTION)) {
+        registered = wanted;
+        if (wanted)
+          ++_preservedKeyAvailableCount;
+        else
+          --_preservedKeyAvailableCount;
+      } else {
+        wchar_t message[160] = {};
+        wsprintfW(message,
+                  L"WeaselTSF: preserved key update failed (register=%u, vkey=%u, modifiers=%lu, hr=0x%08lX)\n",
+                  static_cast<unsigned>(wanted), key.uVKey, key.uModifiers,
+                  static_cast<unsigned long>(hr));
+        OutputDebugStringW(message);
+      }
+    }
+  }
+}
+
+void WeaselTSF::_UninitPreservedKey() {
+  _preservedKeyActive = false;
+  _SetPreservedKeyRegistration(0);
+  if (!_preservedKeyAvailableCount)
+    _pPreservedKeyMgr = nullptr;
+}

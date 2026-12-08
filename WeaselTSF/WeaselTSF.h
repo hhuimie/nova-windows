@@ -183,9 +183,14 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   BOOL _InitKeyEventSink();
   void _UninitKeyEventSink();
   void _ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten);
+  void _HandleKeyEvent(ITfContext* pContext, WPARAM wParam, LPARAM lParam,
+                       BOOL* pfEaten, bool keyUp, bool test);
+  void _ResetKeyEventPending();
 
   BOOL _InitPreservedKey();
   void _UninitPreservedKey();
+  bool _SyncPreservedKey();
+  void _SetPreservedKeyRegistration(DWORD modifier);
 
   BOOL _InitLanguageBar();
   void _UninitLanguageBar();
@@ -216,6 +221,18 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   DWORD _dwTextEditSinkCookie, _dwTextLayoutSinkCookie;
   BYTE _lpbKeyState[256];
   BOOL _fTestKeyDownPending, _fTestKeyUpPending;
+  struct PendingKeyEvent {
+    com_ptr<ITfContext> context;
+    WPARAM vkey = 0;
+    LPARAM lparam = 0;
+    LONG messageTime = 0;
+    BOOL eaten = FALSE;
+    bool hasLParam = false;
+    bool realSeen = false;
+    bool preservedSeen = false;
+  };
+  PendingKeyEvent _testKeyDown, _testKeyUp;
+  bool _keyEventFocused = false;
 
   com_ptr<ITfContext> _pEditSessionContext;
   std::wstring _editSessionText;
@@ -224,6 +241,10 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   com_ptr<CCompartmentEventSink> _pConvertionCompartmentSink;
 
   com_ptr<ITfComposition> _pComposition;
+  unsigned _preservedKeyAvailableCount = 0;
+  bool _preservedKeysRegistered[3][26] = {};
+  com_ptr<ITfKeystrokeMgr> _pPreservedKeyMgr;
+  bool _preservedKeyActive = false;
 
   com_ptr<CLangBarItemButton> _pLangBarButton;
 

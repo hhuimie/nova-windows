@@ -1,4 +1,4 @@
-"""Apply syllable-focus lifecycle and focused-Space candidate selection to Nova Lua."""
+"""Apply syllable-focus lifecycle patches without changing candidate scope or Space."""
 from pathlib import Path
 import argparse
 
@@ -29,20 +29,6 @@ PATCHES = [
     ("nova_quanpin.lua",
      "        set_raw_cursor(ctx, units, math.min(math.max(0, click), raw_length), true)\n",
      "        set_raw_cursor(ctx, units, math.min(math.max(0, click), raw_length), true, true)\n"),
-    ("nova_tree_keys.lua", "local function choose(env, seg, blocks, chosen, alt)\n",
-     "local function choose(env, seg, blocks, chosen, alt, keep_composing)\n"),
-    ("nova_tree_keys.lua", "    if from == 0 and alt.to == #input then\n",
-     "    if not keep_composing and from == 0 and alt.to == #input then\n"),
-    ("nova_tree_keys.lua",
-     "    if code ~= SPACE and list_open(ctx) then return 2 end\n    if code == SPACE then\n",
-     "    if code ~= SPACE and list_open(ctx) then return 2 end\n"
-     "    if code == SPACE and focused and not list_open(ctx) then\n"
-     "        local blocks, focus = parse_tree(tree)\n"
-     "        local chosen, alt = find_choice(blocks, focus, 1)\n"
-     "        if focus and alt then choose(env, seg, blocks, chosen, alt, true) end\n"
-     "        return 1\n"
-     "    end\n"
-     "    if code == SPACE then\n"),
 ]
 
 
@@ -54,12 +40,9 @@ def patch(data_directory):
         if source is None:
             source = path.read_bytes()
         old, new = old_text.encode(), new_text.encode()
-        if source.count(new) == 1:
-            # Several replacements retain their old function signature prefix.
-            remaining = source.replace(new, b"", 1)
-            if old not in remaining:
-                continue
-        if source.count(old) != 1:
+        if source.count(new) == 1 and old not in source.replace(new, b"", 1):
+            continue
+        if new in source or source.count(old) != 1:
             raise ValueError(f"Unsupported {filename} focus implementation; refusing an ambiguous patch")
         updates[path] = source.replace(old, new, 1)
     for path, data in updates.items():
@@ -71,4 +54,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data_directory")
     args = parser.parse_args()
-    print("Syllable-start focus patch:", "applied" if patch(args.data_directory) else "already applied")
+    print("Nova Lua compatibility patch:", "applied" if patch(args.data_directory) else "already applied")

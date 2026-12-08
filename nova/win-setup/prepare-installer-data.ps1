@@ -70,7 +70,7 @@ try {
         url = $url
         sha256 = $expectedHash
         extraction = '7z: data/* only; installer never executed'
-        modifications = @('Win32 AUX filename normalization', 'scheme-aware caret focus lifecycle and focused-Space selection in Lua', 'help.html from current fork checkout')
+        modifications = @('Win32 AUX filename normalization', 'scheme-aware caret focus lifecycle in Lua', 'help.html from current fork checkout')
     } | ConvertTo-Json | Set-Content -Encoding utf8 "$logs/data-source.json"
     Write-Host 'Static Nova data verified; all model, Lua, precompiled dictionary and plugin content came from one release.'
 } finally {

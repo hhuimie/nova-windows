@@ -1,0 +1,403 @@
+// Compiled by run_tsf_preserved_key_runtime_test.py after inserting production
+// method bodies. Fakes cover our state machine, not Windows TSF routing/order.
+#include <Windows.h>
+#include <OleCtl.h>
+#include <msctf.h>
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <set>
+#include <map>
+
+#ifdef NDEBUG
+#error This harness requires assertions enabled.
+#endif
+
+namespace test {
+template <class T> struct com_ptr {
+  T* p = nullptr;
+  com_ptr() = default;
+  com_ptr(T* value) : p(value) {}
+  com_ptr& operator=(T* value) { p = value; return *this; }
+  operator T*() const { return p; }
+  T* operator->() const { return p; }
+  T** operator&() { return &p; }
+};
+struct ITfCompartment {
+  VARTYPE type = VT_I4;
+  LONG value = 0;
+  HRESULT GetValue(VARIANT* result) { result->vt = type; result->lVal = value; return S_OK; }
+  void Release() {}
+};
+struct ITfCompartmentMgr {
+  ITfCompartment disabled, empty;
+  HRESULT GetCompartment(REFGUID guid, ITfCompartment** result) {
+    if (IsEqualGUID(guid, GUID_COMPARTMENT_KEYBOARD_DISABLED)) *result = &disabled;
+    else if (IsEqualGUID(guid, GUID_COMPARTMENT_EMPTYCONTEXT)) *result = &empty;
+    else return E_FAIL;
+    return S_OK;
+  }
+  void Release() {}
+};
+struct ITfContext {
+  ITfCompartmentMgr compartments;
+  HRESULT QueryInterface(REFIID iid, void** result) {
+    if (!IsEqualGUID(iid, IID_ITfCompartmentMgr)) return E_NOINTERFACE;
+    *result = &compartments; return S_OK;
+  }
+  void Release() {}
+};
+struct ITfDocumentMgr {
+  ITfContext* top = nullptr;
+  HRESULT topResult = S_OK;
+  HRESULT GetTop(ITfContext** result) { *result = top; return topResult; }
+  void Release() {}
+};
+struct ITfKeystrokeMgr {
+  std::set<DWORD> owned, failAdd, failRemove;
+  std::map<DWORD, TF_PRESERVEDKEY> registrations;
+  unsigned adds = 0, removes = 0;
+  bool absent = false;
+  HRESULT PreserveKey(TfClientId, REFGUID guid, const TF_PRESERVEDKEY* key,
+                      const wchar_t*, ULONG) {
+    ++adds;
+    assert(key->uVKey >= 'A' && key->uVKey <= 'Z');
+    if (failAdd.count(guid.Data1)) return E_FAIL;
+    assert(owned.insert(guid.Data1).second);
+    registrations[guid.Data1] = *key;
+    return S_OK;
+  }
+  HRESULT UnpreserveKey(REFGUID guid, const TF_PRESERVEDKEY*) {
+    ++removes;
+    if (failRemove.count(guid.Data1)) return E_FAIL;
+    owned.erase(guid.Data1);
+    registrations.erase(guid.Data1);
+    return absent ? CONNECT_E_NOCONNECTION : S_OK;
+  }
+};
+struct ITfThreadMgr {
+  ITfKeystrokeMgr* keys = nullptr;
+  ITfDocumentMgr* document = nullptr;
+  HRESULT QueryInterface(ITfKeystrokeMgr** result) { *result = keys; return S_OK; }
+  HRESULT focusResult = S_OK;
+  HRESULT GetFocus(ITfDocumentMgr** result) { *result = document; return focusResult; }
+};
+LONG fakeMessageTime = 100;
+BYTE keyboardState[256] = {};
+bool keyboardStateAvailable = true;
+LONG GetMessageTime() { return fakeMessageTime; }
+BOOL GetKeyboardState(BYTE* state) {
+  std::memcpy(state, keyboardState, 256); return keyboardStateAvailable;
+}
+namespace nova {
+DWORD modifier = 4;
+DWORD letter_jump_modifier() { return modifier; }
+}
+namespace ibus { constexpr DWORD LOCK_MASK = 2; }
+namespace weasel {
+struct KeyEvent { UINT keycode; DWORD mask; KeyEvent(UINT k, DWORD m) : keycode(k), mask(m) {} };
+struct Status { bool composing = false, ascii_mode = false; };
+}
+struct Client {
+  unsigned calls = 0;
+  BOOL accepted = TRUE;
+  weasel::KeyEvent last{0, 0};
+  BOOL ProcessKeyEvent(const weasel::KeyEvent& key) { ++calls; last = key; return accepted; }
+  void FocusIn() {}
+  void FocusOut() {}
+  void ClearComposition() {}
+};
+struct Candidates { void EndUI() {} void Destroy() {} };
+
+// @GUID_HELPERS@
+
+class WeaselTSF {
+ public:
+  // @PENDING_TYPE@
+  PendingKeyEvent _testKeyDown, _testKeyUp;
+  BOOL _fTestKeyDownPending = FALSE, _fTestKeyUpPending = FALSE;
+  bool _keyEventFocused = false, _preservedKeyActive = false;
+  bool open = true, connected = true, compositionPointer = false;
+  unsigned _preservedKeyAvailableCount = 0, updates = 0;
+  bool _preservedKeysRegistered[3][26] = {};
+  com_ptr<ITfKeystrokeMgr> _pPreservedKeyMgr;
+  com_ptr<ITfThreadMgr> _pThreadMgr;
+  com_ptr<ITfContext> _pEditSessionContext;
+  TfClientId _tfClientId = 1;
+  BOOL _async_edit = FALSE, _committed = FALSE;
+  weasel::Status _status;
+  Client m_client;
+  Candidates candidates;
+  Candidates* _cand = &candidates;
+  BOOL _IsKeyboardOpen() { return open; }
+  BOOL _IsKeyboardDisabled();
+  bool _EnsureServerConnected() { return connected; }
+  BOOL _IsComposing() { return compositionPointer; }
+  void _EndComposition(com_ptr<ITfContext>, bool) { compositionPointer = false; }
+  void _ProcessKeyEvent(WPARAM, LPARAM, BOOL* eaten) {
+    *eaten = m_client.ProcessKeyEvent(weasel::KeyEvent('a', 0));
+  }
+  void _UpdateComposition(com_ptr<ITfContext> context) { ++updates; _pEditSessionContext = context; }
+  void _ResetKeyEventPending();
+  void _HandleKeyEvent(ITfContext*, WPARAM, LPARAM, BOOL*, bool, bool);
+  BOOL _InitPreservedKey();
+  bool _SyncPreservedKey();
+  void _SetPreservedKeyRegistration(DWORD);
+  void _UninitPreservedKey();
+  void _AbortComposition(bool clear = true);
+  STDMETHODIMP OnSetFocus(BOOL);
+  STDMETHODIMP OnTestKeyDown(ITfContext*, WPARAM, LPARAM, BOOL*);
+  STDMETHODIMP OnKeyDown(ITfContext*, WPARAM, LPARAM, BOOL*);
+  STDMETHODIMP OnTestKeyUp(ITfContext*, WPARAM, LPARAM, BOOL*);
+  STDMETHODIMP OnKeyUp(ITfContext*, WPARAM, LPARAM, BOOL*);
+  STDMETHODIMP OnPreservedKey(ITfContext*, REFGUID, BOOL*);
+};
+
+// @METHODS@
+
+struct Fixture {
+  ITfContext a, b;
+  ITfDocumentMgr document;
+  ITfKeystrokeMgr keys;
+  ITfThreadMgr thread;
+  WeaselTSF tsf;
+  Fixture() {
+    nova::modifier = 4;
+    keyboardStateAvailable = true;
+    std::memset(keyboardState, 0, sizeof(keyboardState));
+    keyboardState[VK_CONTROL] = 0x80;
+    ++fakeMessageTime;
+    document.top = &a;
+    thread.document = &document;
+    thread.keys = &keys;
+    tsf._pThreadMgr = &thread;
+    tsf._pEditSessionContext = &a;
+    tsf._keyEventFocused = true;
+    assert(tsf._InitPreservedKey());
+  }
+  void composing() { tsf._status.composing = true; tsf._SyncPreservedKey(); }
+  BOOL preserved(ITfContext* context = nullptr, unsigned modifier = 0, unsigned letter = 0) {
+    BOOL eaten = FALSE;
+    tsf.OnPreservedKey(context ? context : &a, kPreservedKeyGuids[modifier][letter], &eaten);
+    return eaten;
+  }
+  void count(unsigned expected) {
+    assert(keys.owned.size() == expected);
+    assert(tsf._preservedKeyAvailableCount == expected);
+    const DWORD expectedModifiers[] = {TF_MOD_CONTROL, TF_MOD_ALT, TF_MOD_CONTROL | TF_MOD_ALT};
+    for (unsigned group = 0; group < 3; ++group)
+      for (unsigned letter = 0; letter < 26; ++letter) {
+        const auto item = keys.registrations.find(kPreservedKeyGuids[group][letter].Data1);
+        if (item == keys.registrations.end()) continue;
+        assert(item->second.uVKey == 'A' + letter);
+        assert(item->second.uModifiers == expectedModifiers[group]);
+      }
+    for (unsigned group = 0; group < 3; ++group)
+      for (unsigned letter = 0; letter < 26; ++letter)
+        assert(tsf._preservedKeysRegistered[group][letter] ==
+               bool(keys.owned.count(kPreservedKeyGuids[group][letter].Data1)));
+  }
+};
+
+void registration_tests() {
+  Fixture f;
+  f.count(0);
+  f.composing(); f.count(26);
+  const auto added = f.keys.adds;
+  f.tsf._SyncPreservedKey(); assert(f.keys.adds == added);
+  for (DWORD modifier : {8u, 12u, 0u, 4u}) {
+    nova::modifier = modifier;
+    f.tsf._SyncPreservedKey(); f.count(modifier ? 26 : 0);
+  }
+  f.tsf._status.ascii_mode = true; f.tsf._SyncPreservedKey(); f.count(0);
+  f.tsf._status.ascii_mode = false; f.tsf._SyncPreservedKey(); f.count(26);
+  f.tsf.open = false; f.tsf._SyncPreservedKey(); f.count(0);
+  f.tsf.open = true; f.a.compartments.disabled.value = 1; f.tsf._SyncPreservedKey(); f.count(0);
+  f.a.compartments.disabled.value = 0; f.tsf._keyEventFocused = false; f.tsf._SyncPreservedKey(); f.count(0);
+  f.tsf._keyEventFocused = true; f.document.top = &f.b; f.tsf._SyncPreservedKey(); f.count(0);
+  f.document.top = &f.a; f.tsf._SyncPreservedKey(); f.count(26);
+  f.tsf._status.composing = false; f.tsf._SyncPreservedKey(); f.count(0);
+}
+void failure_tests() {
+  // Every selected chord/key can fail independently, without rolling back siblings.
+  for (unsigned group = 0; group < 3; ++group) {
+    for (unsigned letter = 0; letter < 26; ++letter) {
+      Fixture key;
+      nova::modifier = kLetterJumpModifiers[group];
+      key.keys.failAdd.insert(kPreservedKeyGuids[group][letter].Data1);
+      key.composing(); key.count(25);
+      assert(!key.tsf._preservedKeysRegistered[group][letter]);
+      for (unsigned other = 0; other < 3; ++other)
+        if (other != group)
+          for (bool registered : key.tsf._preservedKeysRegistered[other]) assert(!registered);
+      const auto adds = key.keys.adds;
+      key.tsf._SyncPreservedKey(); key.count(25);
+      assert(key.keys.adds == adds + 1);
+      key.keys.failAdd.clear(); key.tsf._SyncPreservedKey(); key.count(26);
+      assert(key.keys.adds == adds + 2);
+    }
+  }
+  Fixture f;
+  const auto ctrlA = kPreservedKeyGuids[0][0].Data1;
+  f.keys.failAdd.insert(ctrlA);
+  f.composing(); f.count(25);
+  f.keys.failAdd.clear(); f.tsf._SyncPreservedKey(); f.count(26);
+  f.keys.failRemove.insert(ctrlA);
+  nova::modifier = 8;
+  f.tsf._SyncPreservedKey(); f.count(27);
+  keyboardState[VK_CONTROL] = 0; keyboardState[VK_MENU] = 0x80;
+  assert(f.preserved(nullptr, 1));  // Failed old group cannot disable the new one.
+  f.keys.failRemove.clear(); f.tsf._SyncPreservedKey(); f.count(26);
+  f.keys.absent = true; f.tsf._UninitPreservedKey(); f.count(0);
+  assert(!f.tsf._pPreservedKeyMgr);
+  f.keys.absent = false; f.tsf._InitPreservedKey(); f.count(26);
+  f.keys.failRemove.insert(kPreservedKeyGuids[1][0].Data1);
+  f.tsf._UninitPreservedKey(); f.count(1);
+  assert(f.tsf._pPreservedKeyMgr && !f.tsf._preservedKeyActive);
+  assert(!f.tsf._InitPreservedKey()); f.count(1); // Residue must not report successful activation.
+  assert(!f.tsf._preservedKeyActive && !f.preserved(nullptr, 1));
+  f.keys.failRemove.clear(); assert(f.tsf._InitPreservedKey()); f.count(26);
+  assert(f.tsf._preservedKeyActive);
+  ++fakeMessageTime; assert(f.preserved(nullptr, 1)); // Recovery cannot stay permanently inactive.
+}
+void sequence_tests() {
+  for (BOOL accepted : {TRUE, FALSE}) {
+    Fixture f; f.composing(); f.tsf.m_client.accepted = accepted;
+    BOOL eaten = !accepted;
+    f.tsf.OnTestKeyDown(&f.a, 'A', 1, &eaten); assert(eaten == accepted);
+    f.tsf.OnTestKeyDown(&f.a, 'A', 1, &eaten); assert(eaten == accepted);
+    assert(f.preserved() == accepted);
+    f.tsf.OnKeyDown(&f.a, 'A', 1, &eaten); assert(eaten == accepted);
+    assert(f.tsf.m_client.calls == 1 && f.tsf.updates == 1);
+  }
+  for (BOOL accepted : {TRUE, FALSE}) {
+    Fixture f; f.composing(); BOOL eaten = !accepted;
+    f.tsf.m_client.accepted = accepted;
+    assert(f.preserved() == accepted);
+    f.tsf.OnTestKeyDown(&f.a, 'A', 1, &eaten); assert(eaten == accepted);
+    f.tsf.OnKeyDown(&f.a, 'A', 1, &eaten); assert(eaten == accepted);
+    assert(f.tsf.m_client.calls == 1 && f.tsf.updates == 1);
+  }
+  { Fixture f; f.composing(); BOOL eaten;
+    f.tsf.OnKeyDown(&f.a, 'A', 1, &eaten);
+    f.tsf._status.composing = false; f.tsf._SyncPreservedKey(); f.count(0);
+    assert(f.preserved()); assert(f.tsf.m_client.calls == 1);
+  }
+  { Fixture f; f.composing(); BOOL eaten;
+    f.tsf.OnTestKeyDown(&f.a, 'A', 1, &eaten);
+    GUID unknown = {};
+    f.tsf.OnPreservedKey(&f.a, unknown, &eaten); assert(!eaten);
+    assert(f.tsf._fTestKeyDownPending && f.tsf._testKeyDown.context == &f.a);
+    assert(!f.preserved(&f.b)); // Wrong context cannot consume unrelated pending.
+    f.tsf.OnKeyDown(&f.a, 'A', 1, &eaten);
+    assert(f.tsf.m_client.calls == 1);
+  }
+  { Fixture f; f.composing(); BOOL eaten;
+    f.tsf.OnTestKeyUp(&f.a, 'A', LPARAM(0x80000001u), &eaten);
+    assert(!f.tsf._fTestKeyDownPending && f.tsf._fTestKeyUpPending);
+    assert(f.preserved()); assert(f.tsf.m_client.calls == 2);
+    f.tsf.OnSetFocus(FALSE); f.count(0);
+    assert(!f.tsf._fTestKeyDownPending && !f.tsf._fTestKeyUpPending);
+    assert(!f.tsf._testKeyDown.context && !f.tsf._testKeyUp.context);
+  }
+  for (unsigned mismatch = 0; mismatch < 4; ++mismatch) {
+    Fixture f; f.composing(); BOOL eaten;
+    f.tsf.OnTestKeyDown(&f.a, 'A', 1, &eaten);
+    if (mismatch == 3) ++fakeMessageTime;
+    f.tsf.OnKeyDown(mismatch == 0 ? &f.b : &f.a,
+                   mismatch == 1 ? 'B' : 'A', mismatch == 2 ? 2 : 1, &eaten);
+    assert(f.tsf.m_client.calls == 2);
+  }
+  { Fixture f; f.composing(); BOOL eaten;
+    f.tsf.OnKeyDown(&f.a, 'A', 1, &eaten);
+    f.tsf.OnKeyDown(&f.a, 'A', 1, &eaten); // Same tick, distinct real events.
+    assert(f.tsf.m_client.calls == 2);
+  }
+}
+void guard_tests() {
+  for (unsigned group = 0; group < 3; ++group)
+    for (unsigned letter = 0; letter < 26; ++letter) {
+      Fixture key; nova::modifier = kLetterJumpModifiers[group];
+      keyboardState[VK_CONTROL] = group == 1 ? 0 : 0x80;
+      keyboardState[VK_MENU] = group == 0 ? 0 : 0x80;
+      keyboardState[VK_CAPITAL] = 1;
+      key.composing(); assert(key.preserved(nullptr, group, letter));
+      assert(key.tsf.m_client.last.keycode == 'a' + letter);
+      assert(key.tsf.m_client.last.mask == (kLetterJumpModifiers[group] | ibus::LOCK_MASK));
+    }
+  Fixture logical; logical.composing();
+  assert(!logical.tsf.compositionPointer && logical.preserved());
+  for (unsigned guard = 0; guard < 14; ++guard) {
+    Fixture f; f.composing();
+    switch (guard) {
+      case 0: f.tsf._status.ascii_mode = true; break;
+      case 1: f.tsf._status.composing = false; break;
+      case 2: f.tsf.open = false; break;
+      case 3: f.a.compartments.disabled.value = 1; break;
+      case 4: nova::modifier = 0; break;
+      case 5: keyboardState[VK_SHIFT] = 0x80; break;
+      case 6: keyboardState[VK_LWIN] = 0x80; break;
+      case 7: f.tsf.connected = false; break;
+      case 8: f.tsf._keyEventFocused = false; break;
+      case 9: f.document.top = &f.b; break;
+      case 10: keyboardState[VK_RWIN] = 0x80; break;
+      case 11: keyboardStateAvailable = false; break;
+      case 12: keyboardState[VK_MENU] = 0x80; break;
+      case 13: f.tsf._pEditSessionContext = &f.b; break;
+    }
+    assert(!f.preserved()); assert(f.tsf.m_client.calls == 0);
+  }
+  // Stale registrations after failed unpreserve must not authorize the old context.
+  { Fixture moved; moved.composing();
+    moved.keys.failRemove = moved.keys.owned;
+    moved.document.top = &moved.b;
+    assert(!moved.preserved()); moved.count(26);
+    assert(moved.tsf.m_client.calls == 0);
+    moved.document.top = &moved.a;
+    assert(moved.preserved()); assert(moved.tsf.m_client.calls == 1);
+  }
+  Fixture f; f.composing(); BOOL eaten = TRUE;
+  f.tsf.OnPreservedKey(nullptr, kPreservedKeyGuids[0][0], &eaten);
+  assert(!eaten && f.tsf.m_client.calls == 0);
+}
+void compartment_tests() {
+  for (LONG disabled : {0L, 1L})
+    for (LONG empty : {0L, 1L}) {
+      Fixture f;
+      f.a.compartments.disabled.value = disabled;
+      f.a.compartments.empty.value = empty;
+      assert(bool(f.tsf._IsKeyboardDisabled()) == bool(disabled || empty));
+    }
+  { Fixture f; f.a.compartments.disabled.value = 1;
+    f.a.compartments.empty.type = VT_EMPTY;
+    assert(f.tsf._IsKeyboardDisabled());
+  }
+  { Fixture f; f.a.compartments.disabled.type = VT_EMPTY;
+    f.a.compartments.empty.value = 1;
+    assert(f.tsf._IsKeyboardDisabled());
+  }
+  for (unsigned missing = 0; missing < 4; ++missing) {
+    Fixture f;
+    if (missing == 0) f.thread.document = nullptr;
+    if (missing == 1) f.document.top = nullptr;
+    if (missing == 2) f.thread.focusResult = E_FAIL;
+    if (missing == 3) f.document.topResult = E_FAIL;
+    assert(f.tsf._IsKeyboardDisabled());
+  }
+}
+}  // namespace test
+int main(int argc, char** argv) {
+  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+  _set_error_mode(_OUT_TO_STDERR);
+  _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+  assert(argc == 2);
+  if (!std::strcmp(argv[1], "registration")) test::registration_tests();
+  else if (!std::strcmp(argv[1], "failure")) test::failure_tests();
+  else if (!std::strcmp(argv[1], "sequence")) test::sequence_tests();
+  else if (!std::strcmp(argv[1], "guard")) test::guard_tests();
+  else if (!std::strcmp(argv[1], "compartment")) test::compartment_tests();
+  else return 2;
+  std::printf("PASS: %s (production bodies; fake state-machine, not Windows TSF/host routing)\n", argv[1]);
+}

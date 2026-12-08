@@ -6,6 +6,29 @@
 
 namespace nova {
 
+template <typename Api, typename Session>
+bool ConsumeConfiguredAltKey(Api* api, Session session, int keycode, unsigned mask,
+                             unsigned modifier, bool& pending) {
+  const bool alt_key = keycode == 0xffe9 || keycode == 0xffea;  // Alt_L / Alt_R
+  if (!alt_key)
+    return false;
+  if (mask & (1u << 14)) {
+    const bool consume = pending;
+    pending = false;
+    return consume;
+  }
+  if ((modifier != 8 && modifier != 12) || api->get_option(session, "ascii_mode"))
+    return false;
+  const char* input = api->get_input(session);
+  if (!input || !*input)
+    return false;
+  char tree[16384] = {};
+  if (!api->get_property(session, "nova_tree", tree, sizeof(tree)) || !*tree)
+    return false;
+  pending = true;
+  return true;
+}
+
 inline bool LetterJumpPosition(std::string_view text,
                                size_t limit,
                                size_t& out) {

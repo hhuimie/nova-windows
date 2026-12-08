@@ -157,6 +157,7 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
   bool _NovaLeftShift(const weasel::KeyEvent& keyEvent, RimeSessionId session_id);
   ULONGLONG m_nova_lshift_time = 0;
   bool m_nova_lshift_used = false;
+  bool m_nova_alt_menu_key_down = false;
   // 要额外上屏的文字，下一次 _Respond 时排在 rime 的上屏文字前面发给客户端。
   std::string m_nova_pending_commit;
   int m_show_notifications_time;

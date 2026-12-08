@@ -28,6 +28,7 @@ public static class NovaSettingsSmoke {
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder text, int count);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr SetFocus(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] public static extern int MapWindowPoints(IntPtr from, IntPtr to, ref Rect rect, uint count);
@@ -101,14 +102,15 @@ function Open-Settings {
     } while ([DateTime]::UtcNow -lt $deadline)
     Assert-True ($window -ne [IntPtr]::Zero) 'Settings window did not appear.'
     Assert-True ([NovaSettingsSmoke]::Text($window) -eq 'Nova 星语 设置') 'Wrong settings window title.'
-    $shortcut = [NovaSettingsSmoke]::GetDlgItem($window, 175)
-    Assert-True ([NovaSettingsSmoke]::Text($shortcut) -eq '字母定位设置…') 'Default-page shortcut missing.'
-    Assert-InClient $window $shortcut
+    Assert-True ([NovaSettingsSmoke]::GetDlgItem($window, 175) -eq [IntPtr]::Zero) 'Input-page locator button should be absent.'
     $tab = [NovaSettingsSmoke]::GetDlgItem($window, 100)
     Assert-True ([NovaSettingsSmoke]::Send($tab, 0x130B, 0, 0) -eq 0) 'Default page changed unexpectedly.'
-    # Invoke the real button handler; it selects the tab and makes that page visible.
-    [void][NovaSettingsSmoke]::Send($window, 0x111, 175, $shortcut.ToInt64())
-    Assert-True ([NovaSettingsSmoke]::Send($tab, 0x130B, 0, 0) -eq 2) 'Shortcut did not select letter-navigation tab.'
+    [void][NovaSettingsSmoke]::SetFocus($tab)
+    foreach ($i in 1..2) {
+        [void][NovaSettingsSmoke]::Send($tab, 0x100, 0x27, 0)
+        [void][NovaSettingsSmoke]::Send($tab, 0x101, 0x27, 0)
+    }
+    Assert-True ([NovaSettingsSmoke]::Send($tab, 0x130B, 0, 0) -eq 2) 'Tab navigation did not select letter settings.'
     $visible = @([NovaSettingsSmoke]::Children($window) | Where-Object { [NovaSettingsSmoke]::IsWindowVisible($_) })
     foreach ($text in @('字母定位', '修饰键：', '定位方式：')) {
         Assert-True (@($visible | Where-Object { [NovaSettingsSmoke]::Text($_) -eq $text }).Count -eq 1) "Missing visible label: $text"
@@ -130,6 +132,19 @@ function Select-Option([IntPtr]$Window, [int]$Id, [int]$Index, [string]$Name, [i
     Assert-True ([NovaSettingsSmoke]::Send($combo, 0x14E, $Index, 0) -eq $Index) 'Cannot select dropdown entry.'
     [void][NovaSettingsSmoke]::Send($Window, 0x111, (0x10000 -bor $Id), $combo.ToInt64())
     Assert-True ($script:registry.GetValue($Name, -1) -eq $Expected) "Real save handler did not persist $Name=$Expected"
+    if ($Name -eq 'NovaLetterJumpModifier') {
+        foreach ($view in @([Microsoft.Win32.RegistryView]::Registry32, [Microsoft.Win32.RegistryView]::Registry64)) {
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, $view)
+            $key = $null
+            try {
+                $key = $base.OpenSubKey('Software\Nova')
+                Assert-True ($null -ne $key -and $key.GetValue($Name, -1) -eq $Expected) "Save handler did not persist $Name=$Expected in $view"
+            } finally {
+                if ($null -ne $key) { $key.Dispose() }
+                $base.Dispose()
+            }
+        }
+    }
 }
 $script:checks = 0
 $script:process = $null

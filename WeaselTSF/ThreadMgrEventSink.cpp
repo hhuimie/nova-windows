@@ -11,7 +11,9 @@ STDMETHODIMP WeaselTSF::OnUninitDocumentMgr(ITfDocumentMgr* pDocMgr) {
 
 STDMETHODIMP WeaselTSF::OnSetFocus(ITfDocumentMgr* pDocMgrFocus,
                                    ITfDocumentMgr* pDocMgrPrevFocus) {
+  _ResetKeyEventPending();
   _InitTextEditSink(pDocMgrFocus);
+  _SyncPreservedKey();
 
   com_ptr<ITfDocumentMgr> pCandidateListDocumentMgr;
   com_ptr<ITfContext> pTfContext = _GetUIContextDocument();
@@ -28,10 +30,14 @@ STDMETHODIMP WeaselTSF::OnSetFocus(ITfDocumentMgr* pDocMgrFocus,
 }
 
 STDMETHODIMP WeaselTSF::OnPushContext(ITfContext* pContext) {
+  _ResetKeyEventPending();
+  _SyncPreservedKey();
   return S_OK;
 }
 
 STDMETHODIMP WeaselTSF::OnPopContext(ITfContext* pContext) {
+  _ResetKeyEventPending();
+  _SyncPreservedKey();
   return S_OK;
 }
 

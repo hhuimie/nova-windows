@@ -27,10 +27,45 @@ class InstallerDataTests(unittest.TestCase):
                 (root / "lua" / filename).write_bytes(source.encode("utf-8"))
             lua = root / "lua" / "nova_sentences.lua"
             self.assertTrue(focus_patch.patch(root))
-            patched = lua.read_bytes()
-            self.assertIn(focus_patch.NEW.encode(), patched)
+            for filename, _, new_text in focus_patch.PATCHES:
+                self.assertIn(new_text.encode(), (root / "lua" / filename).read_bytes())
+            snapshots = {path.name: path.read_bytes() for path in (root / "lua").iterdir()}
             self.assertFalse(focus_patch.patch(root))
-            self.assertEqual(lua.read_bytes(), patched)
+            self.assertEqual(snapshots, {path.name: path.read_bytes() for path in (root / "lua").iterdir()})
+
+    def test_ambiguous_syllable_focus_source_is_rejected_without_writes(self):
+        for filename, old_text, new_text in focus_patch.PATCHES:
+            for state in ("duplicate old", "duplicate new", "mixed"):
+                with self.subTest(filename=filename, anchor=old_text, state=state):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        root = Path(tmp)
+                        (root / "lua").mkdir()
+                        patched = state != "duplicate old"
+                        for name in {row[0] for row in focus_patch.PATCHES}:
+                            source = "\n".join(row[2 if patched else 1] for row in focus_patch.PATCHES
+                                               if row[0] == name)
+                            (root / "lua" / name).write_bytes(source.encode())
+                        path = root / "lua" / filename
+                        extra = new_text if state == "duplicate new" else old_text
+                        path.write_bytes(path.read_bytes() + extra.encode())
+                        snapshots = {path.name: path.read_bytes() for path in (root / "lua").iterdir()}
+                        with self.assertRaisesRegex(ValueError, "Unsupported"):
+                            focus_patch.patch(root)
+                        self.assertEqual(snapshots, {path.name: path.read_bytes()
+                                                     for path in (root / "lua").iterdir()})
+
+    def test_unknown_late_syllable_focus_source_is_rejected_without_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lua").mkdir()
+            for filename in {row[0] for row in focus_patch.PATCHES}:
+                source = "\n".join(row[1] for row in focus_patch.PATCHES if row[0] == filename)
+                (root / "lua" / filename).write_bytes(source.encode())
+            (root / "lua" / "nova_quanpin.lua").write_bytes(b"unsupported source")
+            snapshots = {path.name: path.read_bytes() for path in (root / "lua").iterdir()}
+            with self.assertRaisesRegex(ValueError, "Unsupported"):
+                focus_patch.patch(root)
+            self.assertEqual(snapshots, {path.name: path.read_bytes() for path in (root / "lua").iterdir()})
 
     def test_unknown_syllable_focus_source_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

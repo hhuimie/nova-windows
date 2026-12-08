@@ -43,7 +43,6 @@ enum : int {
   IDC_OVERVIEW_MODE = 172,
   IDC_LETTER_JUMP_MODIFIER = 173,
   IDC_LETTER_JUMP_MODE = 174,
-  IDC_OPEN_LETTER_JUMP = 175,
   IDC_PLUGIN_LIST = 180,
   IDC_PLUGIN_IMPORT = 181,
   IDC_DELETE = 182,
@@ -219,7 +218,7 @@ std::vector<LayoutItem> layout_items() {
 // 按现在的单选个数重新排「输入方式」页上的控件。
 void place_layout_page() {
   int y = kTop;
-  move(g->layout_title, kX, y, kW - 160, 20);
+  move(g->layout_title, kX, y, kW, 20);
   y += 26;
   for (HWND r : g->layout_radios) {
     move(r, kX + 8, y, kW - 8, 22);
@@ -711,9 +710,7 @@ void build() {
 
   // 输入方式：打法（开着的双拼插件和全拼）、辅助码（开着的辅助码插件），更多方案在「插件」页打开。
   // 位置由 place_layout_page 按打法的个数排。
-  g->layout_title = label(kLayoutPage, L"打法", x, top, wd - 160, 20, true);
-  add(kLayoutPage, L"BUTTON", L"字母定位设置…", BS_PUSHBUTTON | WS_TABSTOP,
-      x + wd - 144, top - 4, 144, 26, IDC_OPEN_LETTER_JUMP);
+  g->layout_title = label(kLayoutPage, L"打法", x, top, wd, 20, true);
   g->layout_hint = label(
       kLayoutPage,
       L"马上生效。双拼和全拼学到的词互通，切换不会丢。托盘菜单「输入方式」里也能换"
@@ -820,7 +817,7 @@ void build() {
         L"先匹配最左侧；重复按同一字母向右查找，到末尾后循环。\n"
         L"例如自然码 zfmele：Z 匹配 zf；选音节前停在 z 前，\n"
         L"选音节后停在 zf 后。F 仅在任意字母模式下匹配。\n"
-        L"定位后空格选当前页第一候选；End 回句尾后空格上屏。",
+        L"定位不上屏，仍用数字选字。",
         x, y, wd, 100);
   y += 112;
   label(kLetterJumpPage,
@@ -1008,9 +1005,6 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         std::filesystem::create_directories(nova_store::user_dir(), ec);
         ShellExecuteW(NULL, L"open", nova_store::user_dir().c_str(), NULL, NULL,
                       SW_SHOWNORMAL);
-      } else if (id == IDC_OPEN_LETTER_JUMP) {
-        select_page(kLetterJumpPage);
-        SetFocus(g->letter_jump_modifier);
       } else if (id == IDC_OPEN_DIR) {
         ShellExecuteW(NULL, L"open", WeaselUserDataPath().c_str(), NULL, NULL,
                       SW_SHOWNORMAL);

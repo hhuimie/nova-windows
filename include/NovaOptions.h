@@ -243,9 +243,40 @@ inline void set_caps_shift_to_chinese(bool on) {
 }
 
 // 字母定位修饰键，沿用 ibus 低位 mask：0 关闭、4 Ctrl（默认）、8 Alt、12 Ctrl+Alt。
+// TSF (32-bit) and settings UI (64-bit) must share this preference.
+inline bool read_letter_jump_modifier_view(REGSAM view, DWORD& value) {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, WEASEL_REG_KEY, 0,
+                    KEY_QUERY_VALUE | view, &key) != ERROR_SUCCESS)
+    return false;
+  DWORD type = 0, size = sizeof(value);
+  const LSTATUS status =
+      RegQueryValueExW(key, L"NovaLetterJumpModifier", nullptr, &type,
+                       reinterpret_cast<LPBYTE>(&value), &size);
+  RegCloseKey(key);
+  return status == ERROR_SUCCESS && type == REG_DWORD && size == sizeof(value);
+}
+
+inline void write_letter_jump_modifier_view(REGSAM view, DWORD value) {
+  HKEY key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, WEASEL_REG_KEY, 0, nullptr, 0,
+                      KEY_SET_VALUE | view, nullptr, &key, nullptr) !=
+      ERROR_SUCCESS)
+    return;
+  RegSetValueExW(key, L"NovaLetterJumpModifier", 0, REG_DWORD,
+                 reinterpret_cast<const BYTE*>(&value), sizeof(value));
+  RegCloseKey(key);
+}
+
 inline DWORD letter_jump_modifier() {
-  const DWORD v = reg_dword(L"NovaLetterJumpModifier", 4);
-  return (v == 0 || v == 4 || v == 8 || v == 12) ? v : 4;
+  DWORD v = 0;
+  if (read_letter_jump_modifier_view(KEY_WOW64_64KEY, v) &&
+      (v == 0 || v == 4 || v == 8 || v == 12))
+    return v;
+  if (read_letter_jump_modifier_view(KEY_WOW64_32KEY, v) &&
+      (v == 0 || v == 4 || v == 8 || v == 12))
+    return v;
+  return 4;
 }
 
 inline void set_letter_jump_modifier(DWORD modifier) {
@@ -253,7 +284,8 @@ inline void set_letter_jump_modifier(DWORD modifier) {
       (modifier == 0 || modifier == 4 || modifier == 8 || modifier == 12)
           ? modifier
           : 4;
-  set_reg_dword(L"NovaLetterJumpModifier", v);
+  write_letter_jump_modifier_view(KEY_WOW64_64KEY, v);
+  write_letter_jump_modifier_view(KEY_WOW64_32KEY, v);
 }
 
 // 字母定位：0 任意字母（旧模式）；1 按音节首字母停在音节前（默认）；2 停在整个音节后。

@@ -65,6 +65,32 @@ static FakeRime quanpin() {
 int main() {
   {
     FakeRime r;
+    bool alt_down = false;
+    constexpr unsigned release = 1u << 14;
+    EXPECT(nova::ConsumeConfiguredAltKey(&r, 1, 0xffe9, 0, 8, alt_down));
+    EXPECT(alt_down);
+    EXPECT(nova::ConsumeConfiguredAltKey(&r, 1, 0xffea, release, 8, alt_down));
+    EXPECT(!alt_down);
+    EXPECT(!nova::ConsumeConfiguredAltKey(&r, 1, 0xffe9, 0, 4, alt_down));
+    EXPECT(!alt_down);  // Ctrl-only does not reserve the host Alt menu.
+    EXPECT(!nova::ConsumeConfiguredAltKey(&r, 1, 'A', 8, 8, alt_down));
+    EXPECT(nova::ConsumeConfiguredAltKey(&r, 1, 0xffe9, 12, 12, alt_down));
+    EXPECT(nova::ConsumeConfiguredAltKey(&r, 1, 0xffea, release, 12, alt_down));
+    EXPECT(!nova::ConsumeConfiguredAltKey(&r, 1, 0xffe9, release, 12, alt_down));
+    r.ascii = true;
+    EXPECT(!nova::ConsumeConfiguredAltKey(&r, 1, 0xffe9, 0, 8, alt_down));
+    r.ascii = false;
+    r.input.clear();
+    EXPECT(!nova::ConsumeConfiguredAltKey(&r, 1, 0xffe9, 0, 8, alt_down));
+    r.input = "nihknimf";
+    r.props.erase("nova_tree");
+    EXPECT(!nova::ConsumeConfiguredAltKey(&r, 1, 0xffe9, 0, 8, alt_down));
+    r.input = "nihknimf";
+    r.props.erase("nova_tree");
+    EXPECT(!nova::ConsumeConfiguredAltKey(&r, 1, 0xffe9, 8, 8, alt_down));
+  }
+  {
+    FakeRime r;
     EXPECT(jump(r, 'n') && r.props["nova_cursor"] == "1");
     EXPECT(r.refreshes == 1 && r.last_key == 0xffd1 && r.last_mask == 0);
     EXPECT(r.input == "nihknimf" && r.props["nova_pins"] == "chosen");

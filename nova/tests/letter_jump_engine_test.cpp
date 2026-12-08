@@ -382,36 +382,17 @@ static void run_modes(RimeApi* api, const fs::path& data, const std::string& id,
   }
   api->destroy_session(session);
 }
-struct SpaceChoice {
+static std::string sentence(RimeApi* api, RimeSessionId session) {
   std::string text;
-  size_t from, to;
-};
-static SpaceChoice first_focused_choice(RimeApi* api, RimeSessionId session) {
   for (const auto& line : split(property(api, session, "nova_tree"), '\n')) {
     const auto fields = split(line, '\t');
-    if (fields[0].find('f') == std::string::npos) continue;
-    require(fields.size() > 5, "focused expanded list has no first candidate: " + line);
-    const auto alt = split(fields[5], '\x1f');
-    require(alt.size() == 4 && !alt[0].empty(), "not a normal text/from/to candidate: " + fields[5]);
-    return {alt[0], std::stoul(alt[3]), std::stoul(alt[2])};
+    require(fields.size() >= 5, "malformed sentence tree: " + line);
+    const auto current = split(fields[4], '\x1f');
+    require(!current.empty() && !current[0].empty(), "empty sentence block: " + line);
+    text += current[0];
   }
-  throw std::runtime_error("expanded focused tree missing");
-}
-static std::vector<std::string> space_snapshot(RimeApi* api, RimeSessionId session) {
-  RIME_STRUCT(RimeContext, context);
-  require(!!api->get_context(session, &context), "space snapshot context failed");
-  std::vector<std::string> state = {input(api, session), property(api, session, "nova_pins"),
-                                  context.composition.preedit ? context.composition.preedit : ""};
-  for (int i = 0; i < context.menu.num_candidates; ++i)
-    state.emplace_back(context.menu.candidates[i].text ? context.menu.candidates[i].text : "");
-  api->free_context(&context);
-  // Decoder age flags are render history, not candidate text or scope.
-  for (const auto& line : split(property(api, session, "nova_tree"), '\n')) {
-    const size_t tab = line.find('\t');
-    require(tab != std::string::npos, "malformed post-selection tree");
-    state.push_back(line.substr(tab + 1));
-  }
-  return state;
+  require(!text.empty(), "current sentence missing");
+  return text;
 }
 static std::string committed_text(RimeApi* api, RimeSessionId session) {
   RIME_STRUCT(RimeCommit, commit);
@@ -429,121 +410,32 @@ static void run_focused_space(RimeApi* api, const fs::path& data,
     require(!!api->select_schema(session, "nova"), "space select_schema failed");
     layout(api, session, data, id);
     const bool qp = id == "quanpin";
-    const auto prepare = [&](bool single, bool paged) {
+    for (bool single : {true, false}) for (bool paged : {false, true}) {
       compose(api, session, id, single ? (qp ? "kan" : "kj") : (qp ? "kankan" : "kjkj"),
-              single ? "kj" : "kjkj", id == "zrm" ? "" : single ?
+              single ? "kj" : "kjkj", single ?
               (qp ? "0,0,3" : "0,0,2") : (qp ? "0,0,3,3,6" : "0,0,2,2,4"));
       jump(api, session, 'k', 4, mode, mode == 1 ? 0u : (qp ? 3u : 2u), 0, 2);
       if (!single)
         jump(api, session, 'k', 4, mode, mode == 1 ? (qp ? 3u : 2u) : (qp ? 6u : 4u), 2, 4);
-      const SpaceChoice page_one = first_focused_choice(api, session);
+      const std::string current = sentence(api, session);
       if (paged) {
         require(!!api->process_key(session, 0xff56, 0), "space PageDown rejected");
         candidates(api, session);
-        const auto page_two = first_focused_choice(api, session);
-        require(property(api, session, "nova_alt_page").find("1:") == 0,
-                "space test did not reach page two");
-        require(page_two.text != page_one.text, "page two still shows first-page candidate");
+        require(sentence(api, session) == current, "paging changed current sentence");
+        no_commit(api, session);
       }
-      const auto first = first_focused_choice(api, session);
-      require(first.from == (single ? 0u : 2u) && first.to == (single ? 2u : 4u),
-              "space fixture must select target syllable, not typo correction or whole sentence");
-      return first;
-    };
-    const auto select_space = [&](const SpaceChoice& first) {
-      const std::string code = input(api, session);
-      const std::string before_pins = property(api, session, "nova_pins");
-      require(!!api->process_key(session, ' ', 0), "focused space rejected");
+      require(!property(api, session, "nova_cursor").empty(), "Space fixture lost focus");
+      require(!!api->process_key(session, ' ', 0), "focused Space rejected");
+      require(committed_text(api, session) == current,
+              "focused Space selected an alternative instead of current sentence");
+      require(input(api, session).empty() && property(api, session, "nova_pins").empty() &&
+                  property(api, session, "nova_cursor").empty() && property(api, session, "nova_tree").empty() &&
+                  property(api, session, "nova_jump_before").empty(),
+              "focused Space failed to clear composition");
       no_commit(api, session);
-      require(input(api, session) == code, "focused space cleared/changed non-typo input");
-      candidates(api, session);
-      const std::string pin = std::to_string(first.from) + ":" + std::to_string(first.to) + ":" +
-          code.substr(first.from, first.to - first.from) + ":h:" + first.text + "\n";
-      const std::string pins = property(api, session, "nova_pins");
-      require(pins != before_pins && pins.find(pin) != std::string::npos,
-              "space did not pin current expanded page's first text/from/to: " + pins + " expected " + pin);
-      no_commit(api, session);
-      return space_snapshot(api, session);
-    };
-    for (bool paged : {false, true}) {
-      const auto first = prepare(false, paged);
-      const auto space_state = select_space(first);
-      const auto number_first = prepare(false, paged);
-      require(number_first.text == first.text && number_first.from == first.from && number_first.to == first.to,
-              "Space/1 did not start from identical first candidate");
-      require(!!api->process_key(session, '1', 0), "focused digit 1 rejected");
-      no_commit(api, session);
-      candidates(api, session);
-      require(space_snapshot(api, session) == space_state,
-              "partial-scope Space/1 differ in input, pins, preedit or candidates");
-      std::printf("PASS space layout=%s mode=%u second-syllable page=%u text=%s scope=%zu..%zu equals-digit1\n",
-                  id.c_str(), mode, paged ? 2u : 1u, first.text.c_str(), first.from, first.to);
+      std::printf("PASS Space layout=%s mode=%u single=%d paged=%d commits-current-sentence-and-clears\n",
+                  id.c_str(), mode, single, paged);
     }
-    const auto single = prepare(true, false);
-    select_space(single);
-    const auto digit_single = prepare(true, false);
-    require(digit_single.text == single.text, "single Space/1 first candidate differs");
-    require(!!api->process_key(session, '1', 0), "single digit 1 rejected");
-    require(committed_text(api, session) == single.text && input(api, session).empty(),
-            "full-scope digit1 control must commit chosen text and clear (unlike Space)");
-    no_commit(api, session);
-    std::printf("PASS space layout=%s mode=%u single full-scope retained; digit1 commits\n", id.c_str(), mode);
-
-    // Boundary fixture: expose the real whole-word block as the first expanded choice.
-    // Normal focused pages put single characters first, so page scanning cannot guarantee this scope.
-    compose(api, session, id, qp ? "zhongguo" : "vsgo", "vsgo",
-            qp ? "0,0,5,5,8" : "0,0,2,2,4");
-    jump(api, session, qp ? 'z' : 'v', 4, mode, mode == 1 ? 0u : (qp ? 5u : 2u), 0, 2);
-    const auto word = split(property(api, session, "nova_tree"), '\t');
-    require(word.size() > 5 && word[0].find('f') != std::string::npos && word[1] == "0" && word[2] == "4",
-            "whole-word boundary fixture must cover all input");
-    const std::string text = split(word[4], '\x1f')[0];
-    std::string whole_tree;
-    for (size_t i = 0; i < 5; ++i) whole_tree += (i ? "\t" : "") + word[i];
-    whole_tree += "\t" + text + "\x1f\x1f" + "4\x1f" + "0";
-    api->set_property(session, "nova_tree", whole_tree.c_str());
-    const auto whole = first_focused_choice(api, session);
-    select_space(whole);
-    require(!!api->process_key(session, 0xff57, 0), "End did not cancel focus");
-    candidates(api, session);
-    require(property(api, session, "nova_cursor").empty() &&
-                property(api, session, "nova_jump_before").empty(), "End retained letter focus");
-    require(!!api->process_key(session, ' ', 0), "space after End rejected");
-    require(committed_text(api, session) == whole.text && input(api, session).empty(),
-            "End then space did not commit the selected whole-input candidate");
-    no_commit(api, session);
-    std::printf("PASS space layout=%s mode=%u multi full-scope text=%s retained; End+Space commits\n",
-                id.c_str(), mode, whole.text.c_str());
-
-    // Fault-inject an empty expanded list while keeping a real populated Rime menu.
-    prepare(false, false);
-    std::string empty_tree;
-    for (const auto& line : split(property(api, session, "nova_tree"), '\n')) {
-      const auto fields = split(line, '\t');
-      if (!empty_tree.empty()) empty_tree += '\n';
-      if (fields[0].find('f') == std::string::npos) empty_tree += line;
-      else for (size_t i = 0; i < 5; ++i) empty_tree += (i ? "\t" : "") + fields[i];
-    }
-    const std::string before_input = input(api, session), before_pins = property(api, session, "nova_pins");
-    api->set_property(session, "nova_tree", empty_tree.c_str());
-    require(!!api->process_key(session, ' ', 0), "empty expanded list space not consumed");
-    no_commit(api, session);
-    require(input(api, session) == before_input && property(api, session, "nova_pins") == before_pins,
-            "empty expanded list space mutated or committed input");
-    std::printf("PASS space layout=%s mode=%u empty expanded list cannot commit\n", id.c_str(), mode);
-
-    compose(api, session, id, qp ? "kankan" : "kjkj", "kjkj",
-            qp ? "0,0,3,3,6" : "0,0,2,2,4");
-    RIME_STRUCT(RimeContext, context);
-    require(!!api->get_context(session, &context), "unfocused context failed");
-    const std::string sentence = context.menu.candidates[0].text;
-    api->free_context(&context);
-    require(!!api->process_key(session, ' ', 0), "unfocused space rejected");
-    require(committed_text(api, session) == sentence, "unfocused space did not commit first whole sentence");
-    require(input(api, session).empty() && property(api, session, "nova_pins").empty() &&
-                property(api, session, "nova_cursor").empty(), "unfocused space did not clear composition");
-    no_commit(api, session);
-    std::printf("PASS space layout=%s mode=%u unfocused commits sentence and clears\n", id.c_str(), mode);
   } catch (...) {
     std::fprintf(stderr, "SPACE CASE layout=%s mode=%u input=%s pins=%s page=%s\ntree:\n%s\n",
                  id.c_str(), mode, input(api, session).c_str(), property(api, session, "nova_pins").c_str(),
