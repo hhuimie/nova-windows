@@ -164,7 +164,7 @@ try {
     $result.modifier_entries = @([NovaSettingsSmoke]::Entries($modifier))
     $result.mode_entries = @([NovaSettingsSmoke]::Entries($mode))
     Assert-True (($result.modifier_entries -join '|') -ceq 'Ctrl（默认）|Alt|Ctrl+Alt|关闭') 'Wrong modifier entries.'
-    Assert-True (($result.mode_entries -join '|') -ceq '任意字母（旧模式）|音节首字母 → 音节前（默认）|音节首字母 → 整个音节后') 'Wrong mode entries.'
+    Assert-True (($result.mode_entries -join '|') -ceq '任意字母|音节首字母 → 音节前（默认）|音节首字母 → 整个音节后') 'Wrong mode entries.'
     Assert-True ([NovaSettingsSmoke]::Send($modifier, 0x147, 0, 0) -eq 0) 'Default modifier is not Ctrl.'
     Assert-True ([NovaSettingsSmoke]::Send($mode, 0x147, 0, 0) -eq 1) 'Default mode is not syllable-before.'
     $values = @(4, 8, 12, 0)
