@@ -13,6 +13,7 @@
 #include <rime_api.h>
 #include <NovaOptions.h>
 #include <NovaPlugins.h>
+#include <NovaLetterJump.h>
 
 #define TRANSPARENT_COLOR 0x00000000
 
@@ -325,8 +326,13 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
     m_active_session = ipc_id;
     return TRUE;
   }
-  Bool handled = rime_api->process_key(session_id, keyEvent.keycode,
-                                       expand_ibus_modifier(keyEvent.mask));
+  Bool handled =
+      (keyEvent.mask & (ibus::Modifier::CONTROL_MASK | ibus::Modifier::ALT_MASK)) &&
+      nova::HandleLetterJump(rime_api, session_id, keyEvent.keycode, keyEvent.mask,
+                             nova::letter_jump_modifier(), nova::letter_jump_mode());
+  if (!handled)
+    handled = rime_api->process_key(session_id, keyEvent.keycode,
+                                    expand_ibus_modifier(keyEvent.mask));
   // vim_mode when keydown only
   if (!handled && !(keyEvent.mask & ibus::Modifier::RELEASE_MASK)) {
     bool isVimBackInCommandMode =
@@ -465,6 +471,8 @@ bool RimeWithWeaselHandler::NovaAction(int kind,
   if (m_disabled)
     return false;
   const RimeSessionId session = to_session_id(ipc_id);
+  if (kind == NOVA_ACT_CURSOR || kind == NOVA_ACT_LETTER)
+    rime_api->set_property(session, "nova_jump_before", "");
   constexpr int kKeyPageUp = 0xff55, kKeyPageDown = 0xff56, kKeyF20 = 0xffd1;
   bool res = false;
   switch (kind) {

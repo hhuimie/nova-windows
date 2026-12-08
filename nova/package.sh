@@ -79,6 +79,7 @@ rm -rf "$D"
 mkdir -p "$D"
 rsync -a --exclude squirrel.yaml --exclude installation.yaml --exclude user.yaml "$SS/" "$D/"
 cp output/data/weasel.yaml nova/help.html "$D/"
+python3 nova/win-setup/patch_letter_focus.py "$D"
 xz -dc "$D/nova_aux/nova_wx.base.xz" >"$D/nova_aux/nova_wx.base.txt"
 rm "$D/nova_aux/nova_wx.base.xz"
 [ -s "$D/nova_aux/nova_wx.base.txt" ] || { echo "缺少辅助码数据 nova_aux/nova_wx.base.txt"; exit 1; }
