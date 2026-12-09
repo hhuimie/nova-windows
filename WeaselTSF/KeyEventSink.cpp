@@ -248,6 +248,10 @@ void WeaselTSF::_RefreshLetterJumpKeyHook() {
   if (state == _novaLetterJumpHookState)
     return;
   _novaLetterJumpHookState = state;
+  // 钩子状态变化记一笔:这是判断"钩子该不该在场"的唯一证据。
+  nova::trace::Decision(state.armed ? "hook_state_armed" : "hook_state_disarmed",
+                        state.armed, state.configured != 0,
+                        state.candidateMask != 0);
   nova::keyhook::UpdateArmed(state.armed, state.configured, state.scope,
                              state.candidateMask);
 }

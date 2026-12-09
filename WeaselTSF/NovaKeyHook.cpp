@@ -9,6 +9,13 @@
 //   * 组合键动作交给宿主线程注册的回调处理(与普通按键路径同一线程)。
 #include "stdafx.h"
 
+// 钩子路径的键不会进入应用队列,TSF 层的 trace 看不到它们 —— 不在这里记,
+// 这条路在日志里就是完全不可见的(实测踩过)。
+//
+// 代价:被吞掉的组合键会在回调里写一行日志(几十微秒,只发生在真正接管的键上,
+// 普通打字不写)。宿主卡死时系统仍会按 LowLevelHooksTimeout 自动摘钩子,不会挂住输入。
+#include <NovaLetterJumpTrace.h>
+
 #include "NovaKeyHook.h"
 
 #include <cstdint>
@@ -210,8 +217,13 @@ LRESULT CALLBACK HookProc(int code, WPARAM wParam, LPARAM lParam) {
   const unsigned heldLetters = g_held_letters.load(std::memory_order_relaxed);
   const Decision decision = Decide(event, g_state, heldLetters);
 
-  if (!decision.swallow)
+  if (!decision.swallow) {
+    // 武装状态下带着修饰键却被放行:这是"钩子在场但没接管"的唯一可见证据。
+    if (event.physical != 0 &&
+        g_state.armed.load(std::memory_order_relaxed))
+      nova::trace::Decision("hook_pass", true, false, false);
     return CallNextHookEx(nullptr, code, wParam, lParam);
+  }
 
   if (decision.letter) {
     const unsigned bit = 1u << static_cast<unsigned>(decision.index);
@@ -219,6 +231,9 @@ LRESULT CALLBACK HookProc(int code, WPARAM wParam, LPARAM lParam) {
       g_held_letters.fetch_and(~bit, std::memory_order_relaxed);
     else
       g_held_letters.fetch_or(bit, std::memory_order_relaxed);
+    if (!decision.release)
+      nova::trace::Decision(decision.chord ? "hook_chord" : "hook_swallow_no_target",
+                            true, decision.chord, true);
     if (decision.chord && g_chord_handler != nullptr)
       g_chord_handler(g_chord_context, decision.index, decision.modifier);
   }
@@ -239,8 +254,10 @@ Snapshot& State() {
 }
 
 bool Install() {
-  if (!PriorityEnabled())
+  if (!PriorityEnabled()) {
+    nova::trace::Decision("hook_install_skipped_disabled", false, false, false);
     return false;
+  }
   if (g_hook.load(std::memory_order_relaxed) != nullptr)
     return true;  // 已经装上了
   const unsigned long long generation =
@@ -250,17 +267,22 @@ bool Install() {
                           reinterpret_cast<LPCWSTR>(&HookProc), &module))
     return false;
   HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, HookProc, module, 0);
-  if (hook == nullptr)
+  if (hook == nullptr) {
+    nova::trace::Decision("hook_install_failed", true, false, false);
     return false;
+  }
   g_hook_generation.store(generation, std::memory_order_relaxed);
   g_hook.store(hook, std::memory_order_relaxed);
+  nova::trace::Decision("hook_install_ok", true, true, false);
   return true;
 }
 
 void Uninstall() {
   HHOOK hook = g_hook.exchange(nullptr, std::memory_order_acq_rel);
-  if (hook != nullptr)
+  if (hook != nullptr) {
     UnhookWindowsHookEx(hook);
+    nova::trace::Decision("hook_uninstall", true, true, false);
+  }
   g_held_letters.store(0, std::memory_order_relaxed);
 }
 
@@ -277,12 +299,15 @@ void Rearm() {
                           reinterpret_cast<LPCWSTR>(&HookProc), &module))
     return;
   HHOOK fresh = SetWindowsHookExW(WH_KEYBOARD_LL, HookProc, module, 0);
-  if (fresh == nullptr)
+  if (fresh == nullptr) {
+    nova::trace::Decision("hook_rearm_failed", true, false, false);
     return;  // 装不上就保持旧钩子继续工作
+  }
   g_hook_generation.store(generation, std::memory_order_relaxed);
   const HHOOK old = g_hook.exchange(fresh, std::memory_order_acq_rel);
   if (old != nullptr)
     UnhookWindowsHookEx(old);
+  nova::trace::Decision("hook_rearm_ok", true, true, false);
 }
 
 void UpdateArmed(bool armed, unsigned configuredModifier, unsigned scope,
@@ -298,8 +323,11 @@ void UpdateArmed(bool armed, unsigned configuredModifier, unsigned scope,
 }
 
 void OnModifierPressed() {
-  if (!PriorityEnabled())
+  if (!PriorityEnabled()) {
+    nova::trace::Decision("hook_trigger_skipped_disabled", false, false, false);
     return;
+  }
+  nova::trace::Decision("hook_trigger", true, true, false);
   if (g_hook.load(std::memory_order_relaxed) == nullptr) {
     // 第一次:此刻装上的钩子就是最新安装的,天然排在更早的全局钩子之前。
     Install();
