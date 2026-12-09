@@ -5,6 +5,7 @@
 #include "CandidateList.h"
 #include "ResponseParser.h"
 #include <NovaOptions.h>
+#include <NovaLetterJumpTrace.h>
 #include <resource.h>
 
 static weasel::KeyEvent prevKeyEvent;
@@ -226,11 +227,33 @@ const std::array<bool, 26>& WeaselTSF::_LetterJumpLetters() const {
   return _novaLetterJumpCandidates.forMode(nova::letter_jump_mode());
 }
 
+// Nova 武装状态：输入法侧有候选框且定位可用。
+// 与 _LetterJumpAuthorized 的唯一差别是不要求 pContext == _novaLetterJumpContext，
+// 也不要求 GetTop() == pContext：Alt 边沿可能被宿主投递到另一个 context，
+// 此时若仍然放行 Alt，应用就会弹出菜单栏/抢走加速键 —— 正是要消灭的现象。
+// 判定只依赖输入法自己的状态：焦点、组字、英文模式、键盘可用性。
+// 拿不到这些状态时一律判为未武装：Alt 照常交给应用，绝不因为判断不了
+// 就抢走应用的菜单/加速键。
+bool WeaselTSF::_LetterJumpArmed() {
+  return _novaLetterJumpHasFocus && !_novaLetterJumpAborted &&
+         _status.composing && !_status.ascii_mode && !_IsKeyboardDisabled() &&
+         !(_isToOpenClose && !_IsKeyboardOpen());
+}
+
 void WeaselTSF::_DispatchLetterJump(ITfContext* pContext, WPARAM key,
-                                      LPARAM keyInfo) {
+                                      LPARAM keyInfo, const char* tracePhase) {
   const unsigned letter = static_cast<unsigned>(key - 'A');
-  if (!_LetterJumpLetters()[letter])
+  if (!_LetterJumpLetters()[letter]) {
+    if (nova::trace::Enabled())
+      nova::trace::DispatchSkipped(
+          "not_in_candidate_set",
+          nova::trace::LetterSetSize(_LetterJumpLetters()));
     return;  // All-A-Z scope consumes a missing target without sending it to Rime.
+  }
+  // Nova trace: 派发归属和候选集合大小，没有字母内容。
+  if (nova::trace::Enabled())
+    nova::trace::Dispatch(tracePhase,
+                          nova::trace::LetterSetSize(_LetterJumpLetters()));
   _fTestKeyDownPending = FALSE;
   _fTestKeyUpPending = FALSE;
   BOOL ignored = FALSE;
@@ -240,6 +263,13 @@ void WeaselTSF::_DispatchLetterJump(ITfContext* pContext, WPARAM key,
 
 bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
                                     LPARAM lParam, BOOL* pfEaten, bool realEvent) {
+  // Nova trace: 按键入口只记类别和修饰键掩码（没有字母、扫描码或输入内容）。
+  if (nova::trace::Enabled())
+    nova::trace::KeyEntry(realEvent ? "Real" : "Test",
+                          nova::trace::KeyClass(wParam),
+                          LetterJumpConfiguredModifier(),
+                          _LetterJumpPhysicalModifiers(),
+                          (static_cast<ULONG_PTR>(lParam) & 0x80000000u) != 0);
   // Settings may change during composition without another edit response.
   _RefreshLetterJumpPreservedKeys();
   const unsigned configured = LetterJumpConfiguredModifier();
@@ -248,43 +278,88 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
   const bool altKey = wParam == VK_MENU || wParam == VK_LMENU ||
                       wParam == VK_RMENU;
   if (altKey) {
-    // A FALSE Test-up may have no Real-up; a fresh press ends the old bypass.
-    if (!keyUp && !(static_cast<ULONG_PTR>(lParam) & 0x40000000u)) {
-      _novaLetterJumpAltBypass = false;
-      _novaLetterJumpAltKey = 0;
-      _novaLetterJumpAltExtended = false;
-    }
+    const bool repeat = (static_cast<ULONG_PTR>(lParam) & 0x40000000u) != 0;
     const bool sameAlt = wParam == _novaLetterJumpAltKey &&
                          ((lParam & 0x01000000) != 0) == _novaLetterJumpAltExtended;
-    if (!keyUp && (configured & nova::tsf::kAlt) &&
-        nova::tsf::ExactLetterJumpModifier(configured, physical) &&
-        _LetterJumpAuthorized(pContext)) {
-      // Keep both Alt edges out of ascii_composer; matched letters are routed separately.
-      _novaLetterJumpAltBypass = true;
-      _novaLetterJumpAltKey = wParam;
-      _novaLetterJumpAltExtended = (lParam & 0x01000000) != 0;
-      *pfEaten = FALSE;
-      return true;
-    }
-    if (keyUp && sameAlt && _novaLetterJumpAltBypass) {
-      *pfEaten = FALSE;
-      if (realEvent) {
-        _novaLetterJumpAltBypass = false;
+    if (keyUp) {
+      // The release follows the ownership of its press. An Alt down eaten by
+      // the IME always has its matching release eaten as well, even when the
+      // composition ended, the focus moved or the modifier setting changed:
+      // a lone release must never reach the application.
+      if (sameAlt && _novaLetterJumpAltBypass) {
+        *pfEaten = TRUE;
+        // The press is released: a later press of the same key is judged
+        // again instead of inheriting this ownership.
+        _novaLetterJumpAltOwnedPending = false;
+        if (realEvent) {
+          _novaLetterJumpAltBypass = false;
+          _novaLetterJumpAltKey = 0;
+        }
+        // Nova trace: the Alt edge was eaten by the IME (pfEaten=1).
+        nova::trace::Decision("alt_bypass", false, false, true);
+        return true;
       }
+      // This press was handed to the application, so its release goes there
+      // too: exactly the behaviour before this change.
+      nova::trace::Decision("other", false, false, false);
+      return false;
+    }
+    if (repeat && sameAlt) {
+      // A physical repeat (bit 30) never re-decides: the press keeps its owner.
+      if (_novaLetterJumpAltBypass) {
+        *pfEaten = TRUE;
+        nova::trace::Decision("alt_bypass", false, false, true);
+        return true;
+      }
+      nova::trace::Decision("other", false, false, false);
+      return false;
+    }
+    if (sameAlt && _novaLetterJumpAltBypass &&
+        _novaLetterJumpAltOwnedPending) {
+      // The Real phase of a press the IME already owns: the eaten-down debt
+      // is paid here, so the ownership never flips in the middle of one press
+      // and the application never sees one half of the chord.
+      *pfEaten = TRUE;
+      nova::trace::Decision("alt_bypass", false, false, true);
       return true;
     }
+    // A fresh press is judged again against the current state and settings.
+    const bool owned = (configured & nova::tsf::kAlt) &&
+                       nova::tsf::ExactLetterJumpModifier(configured, physical) &&
+                       _LetterJumpArmed();
+    _novaLetterJumpAltBypass = owned;
+    _novaLetterJumpAltKey = wParam;
+    _novaLetterJumpAltExtended = (lParam & 0x01000000) != 0;
+    _novaLetterJumpAltOwnedPending = owned;
+    if (owned) {
+      // Armed: the Alt edge belongs to the IME only. The application never
+      // sees the down, so it cannot open a menu bar or steal an accelerator.
+      // The edge is still kept out of ascii_composer (matched letters are
+      // routed separately), so Rime never sees it as ordinary input.
+      *pfEaten = TRUE;
+      // Nova trace: the Alt edge was eaten by the IME (pfEaten=1).
+      nova::trace::Decision("alt_bypass", true, false, true);
+      return true;
+    }
+    // Not armed: Alt behaves exactly as before and travels the normal path.
+    nova::trace::Decision("other", false, false, false);
     return false;
   }
-  if (wParam < 'A' || wParam > 'Z')
+  if (wParam < 'A' || wParam > 'Z') {
+    nova::trace::Decision("not_a_letter", false, false, false);
     return false;
+  }
   const unsigned letter = static_cast<unsigned>(wParam - 'A');
   if (keyUp) {
     if (_novaLetterJumpDispatch.held(letter)) {
       *pfEaten = TRUE;
       if (realEvent)
         _novaLetterJumpDispatch.release(letter, static_cast<std::uint32_t>(lParam));
+      nova::trace::Decision("letter_held_branch", false, false, true);
       return true;
     }
+    // 定位不持有这次抬起：不吞、不派发，键继续走普通路径。
+    nova::trace::Decision("letter_passthrough_nomodifier", false, false, false);
     return false;
   }
   if (_novaLetterJumpDispatch.held(letter)) {
@@ -295,6 +370,7 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
         !_novaLetterJumpDispatch.paired(
             letter, phase, static_cast<std::uint32_t>(lParam))) {
       *pfEaten = FALSE;
+      nova::trace::Decision("letter_held_branch", false, false, false);
       return true;
     }
     const bool fresh = _novaLetterJumpDispatch.claim(
@@ -306,14 +382,20 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
         nova::tsf::ExactLetterJumpModifier(configured, physical) &&
         (nova::letter_jump_scope() == 1 || _LetterJumpLetters()[letter]);
     if (fresh && stillAuthorized)
-      _DispatchLetterJump(pContext, wParam, lParam);
+      _DispatchLetterJump(pContext, wParam, lParam,
+                          realEvent ? "Real" : "Test");
+    nova::trace::Decision("letter_held_branch", stillAuthorized,
+                          stillAuthorized, true);
     return true;  // Previously eaten down cannot leak its Real/repeat edge.
   }
   if (!nova::tsf::ExactLetterJumpModifier(configured, physical)) {
     if (physical & (nova::tsf::kControl | nova::tsf::kAlt)) {
       *pfEaten = FALSE;  // Preserve extra Shift/Win/AltGr in the official path.
+      nova::trace::Decision("letter_passthrough_nomodifier", false, false,
+                            false);
       return true;
     }
+    nova::trace::Decision("letter_passthrough_nomodifier", false, false, false);
     return false;
   }
   // ITfKeyEventSink Test/Real is authoritative for consumption; PreserveKey is
@@ -322,14 +404,19 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
   const bool allowed = nova::letter_jump_scope() == 1 ||
                        _LetterJumpLetters()[letter];
   *pfEaten = authorized && allowed;
-  if (!*pfEaten)
+  if (!*pfEaten) {
+    nova::trace::Decision("letter_eaten_not_authorized", authorized, allowed,
+                          false);
     return true;
+  }
   const auto phase = realEvent ? nova::tsf::LetterJumpDispatch::Phase::Real
                                : nova::tsf::LetterJumpDispatch::Phase::Test;
   if (_novaLetterJumpDispatch.claim(letter, phase,
                                     static_cast<std::uint32_t>(lParam),
                                     configured))
-    _DispatchLetterJump(pContext, wParam, lParam);
+    _DispatchLetterJump(pContext, wParam, lParam,
+                        realEvent ? "Real" : "Test");
+  nova::trace::Decision("letter_eaten_authorized", authorized, allowed, true);
   return true;
 }
 
@@ -349,6 +436,9 @@ void WeaselTSF::_RefreshLetterJumpPreservedKeys() {
   _novaLetterJumpAppliedScope = scope;
   _novaLetterJumpAppliedLetters = letters;
   _novaLetterJumpRegistrationRetry = FALSE;
+  // Nova trace: 只记 Preserve/Unpreserve 的计数，不逐字母逐条（不暴露字母集合）。
+  unsigned preserve_attempt = 0, preserve_ok = 0, preserve_fail = 0;
+  unsigned unpreserve_attempt = 0, unpreserve_ok = 0, unpreserve_fail = 0;
   for (unsigned group = 0; group < 3; ++group) {
     const unsigned modifier = group + 1;
     for (unsigned letter = 0; letter < 26; ++letter) {
@@ -359,23 +449,39 @@ void WeaselTSF::_RefreshLetterJumpPreservedKeys() {
       const bool wantedKey = wanted == modifier &&
                              (scope == 1 || letters[letter]);
       if (owned && !wantedKey) {
-        if (SUCCEEDED(_novaLetterJumpMgr->UnpreserveKey(guid, &key)))
+        ++unpreserve_attempt;
+        if (SUCCEEDED(_novaLetterJumpMgr->UnpreserveKey(guid, &key))) {
           owned = false;
-        else
+          ++unpreserve_ok;
+        } else {
           _novaLetterJumpRegistrationRetry = TRUE;
+          ++unpreserve_fail;
+        }
       } else if (!owned && wantedKey) {
+        ++preserve_attempt;
         if (SUCCEEDED(_novaLetterJumpMgr->PreserveKey(
-                _tfClientId, guid, &key, L"Nova letter locator", 19)))
+                _tfClientId, guid, &key, L"Nova letter locator", 19))) {
           owned = true;
-        else
+          ++preserve_ok;
+        } else {
           _novaLetterJumpRegistrationRetry = TRUE;
+          ++preserve_fail;
+        }
       }
     }
   }
+  if (nova::trace::Enabled())
+    nova::trace::PreserveCounts(preserve_attempt, preserve_ok, preserve_fail,
+                                 unpreserve_attempt, unpreserve_ok,
+                                 unpreserve_fail);
 }
 
 STDMETHODIMP WeaselTSF::OnSetFocus(BOOL fForeground) {
   _novaLetterJumpHasFocus = fForeground;
+  // Nova trace: 焦点迁移（只有布尔状态和计数）。
+  if (nova::trace::Enabled())
+    nova::trace::Focus(fForeground != FALSE, LetterJumpConfiguredModifier(),
+                       nova::trace::LetterSetSize(_LetterJumpLetters()));
   if (fForeground)
     m_client.FocusIn();
   else {
@@ -488,19 +594,28 @@ STDMETHODIMP WeaselTSF::OnPreservedKey(ITfContext* pContext,
               modifier == LetterJumpConfiguredModifier() &&
               (nova::letter_jump_scope() == 1 || _LetterJumpLetters()[letter]),
           modifier, physical);
-      if (!continuation && !authorized)
+      if (!continuation && !authorized) {
+        // Nova trace: 只记组号，不记字母下标。
+        nova::trace::Preserved(static_cast<int>(group), false, false, false);
         return S_OK;
+      }
       *pfEaten = TRUE;
-      if (_novaLetterJumpDispatch.claim(
-              letter, nova::tsf::LetterJumpDispatch::Phase::Preserved, 0,
-              modifier) && authorized) {
+      const bool claimed = _novaLetterJumpDispatch.claim(
+          letter, nova::tsf::LetterJumpDispatch::Phase::Preserved, 0,
+          modifier);
+      const bool dispatched = claimed && authorized;
+      if (dispatched) {
         const LPARAM keyInfo =
             static_cast<LPARAM>(MapVirtualKeyW('A' + letter, MAPVK_VK_TO_VSC)) << 16;
-        _DispatchLetterJump(pContext, 'A' + letter, keyInfo);
+        _DispatchLetterJump(pContext, 'A' + letter, keyInfo, "Preserved");
       }
+      nova::trace::Preserved(static_cast<int>(group), authorized, true,
+                             dispatched);
       return S_OK;
     }
   }
+  // 未知 GUID：只记一次「没有匹配」，不记 GUID 内容。
+  nova::trace::Preserved(-1, false, false, false);
   return S_OK;
 }
 
@@ -549,6 +664,7 @@ void WeaselTSF::_UninitPreservedKey() {
   _novaLetterJumpAltBypass = false;
   _novaLetterJumpAltKey = 0;
   _novaLetterJumpAltExtended = false;
+  _novaLetterJumpAltOwnedPending = false;
   _RefreshLetterJumpPreservedKeys();
   for (const auto& group : _novaLetterJumpOwned)
     for (bool owned : group)

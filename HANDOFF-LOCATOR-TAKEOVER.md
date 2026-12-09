@@ -1,13 +1,16 @@
 # Nova 字母定位接管补丁：续作交接
 
+> **2026-12-09 下午新结论（先读）：① 本机定位修饰键实测是 Ctrl(4) 而不是 Alt(8)**（注册表 HKCU\Software\Nova 两视图一致 + 设置界面显示「Ctrl（默认）」），因此 Alt+字母从来不是定位组合，记事本弹菜单是**配置导致的必然结果**；安装器/界面不存在把 Alt 写成 Ctrl 的缺陷。② 真实宿主**没有定位专用日志**（LogLevel 未开、nova_ui.log 按设计不含定位信息、glog 只记属性名），取证缺口已确认。③ 顺带查出**宿主被 Nova 打死**的真实故障：WeaselUI/d2d.cpp 的 D2D1_DEBUG_LEVEL_INFORMATION 把 D2D 调试层拉进宿主，候选窗体绘制时 DebugBreak 直接终止宿主进程（Notepad2 在候选窗体弹出后 3.6 秒被杀），已用最小探针复现同一异常码。④ 用户新规格：**有候选框时定位快捷键完全归输入法**（修饰键边沿与字母都不下发应用），已实现并双架构回归通过。⑤ 本机设置已改为 修饰键=Alt(8)、接管范围=全部 A-Z(1)。新包 **1.0.5.11-locator** 待 CI 出包后交付。
+> **最新实测反馈（2026-12-09）：用户测试 1.0.5.10 后，记事本 Alt 仍有问题，Ctrl+Z 在部分应用仍有问题。真实宿主未通过；CI 成功不代表故障已修复。未新增 TSF 定位专用日志。新会话请优先读[真实宿主失败交接](<HANDOFF-LOCATOR-HOST-FAILURE.md>)。**
+
 更新：2026-12-09（Asia/Shanghai）
-状态：**本轮按用户澄清区分任意字母与音节前/后的动态接管集合；生产接管和最终测试结果由主线程验收。用户已授权在本分支精确提交后提交 CI，目标测试包为 1.0.5.10-locator / PE 1.0.5.10。旧版 1.0.5.9 含快捷键泄漏 bug，不是本轮结果。新包构建、安装/settings smoke 与 Chrome/记事本真实键盘验收待完成；没有在本机注册 IME。**
+状态：**本轮动态接管与快捷键泄漏修复已在源码提交 2fb519472f9481600659aa7ad70668fa2413adeb 完成本地验收及 CI。run 48233932238 全部 success，含 x64/Win32 构建、构建出的 Rime 验证、installer/settings smoke 与产物上传；1.0.5.10-locator / PE 1.0.5.10 已下载并核验来源与哈希。旧版 1.0.5.9 含快捷键泄漏 bug，不是本轮结果。Chrome/记事本物理键盘与 Alt 系统边沿菜单仍待用户复测；没有在本机安装/注册 IME。**
 
 ## 1. 下一位代理先做什么
 
-1. 主线程汇总本轮模式集合、生产回调与测试差异，完成静态核对及必要回归后，冻结用于 CI 的精确 commit。
-2. push `feat/letter-jump-upstream` 到Fork后，新的[主线安装器CI](<F:/DSH/WorkSpace/nova-upstream-locator/.github/workflows/nova-installer.yml>)会从该精确提交构建，目标版本为`1.0.5.10-locator`（Windows PE 四段版本`1.0.5.10`）；仅以该run的exe、SHA256SUMS和BUILD-SOURCES.json作为新包候选。CI尚待触发。
-3. 仅在CI、临时GitHub-hosted runner安装/settings smoke通过且产物版本/SHA/来源核对后，把新artifact交用户。旧`1.0.5.9-locator`已发布并含已知快捷键泄漏bug，严禁作为修复验收或新交付证据。
+1. 本轮源码已提交、推送并冻结于 `2fb519472f9481600659aa7ad70668fa2413adeb`；本地回归与本次 CI 已通过，不再等待提交或新包构建。
+2. [主线安装器 CI run 48233932238](https://github.com/hhuimie/nova-windows/actions/runs/48233932238) 的 source-tests、installer 及全部步骤均 success；x64/Win32 构建、构建出的 Rime 验证、安装/settings smoke、artifact upload 全部通过。
+3. 新包版本、SHA 与来源已核对，见第 8 节；最终交付目录 `output/ci-nova-1.0.5.10-locator` 已由交付代理整理并冻结。旧 `1.0.5.9-locator` 含已知快捷键泄漏 bug，严禁作为修复验收或新交付证据。
 4. 请用户完全退出并重启 Chrome/记事本后复测小写 Alt+W 命中定位不能关闭标签，并覆盖 Ctrl+Z 含/不含 z、范围外恢复撤销、Shift/Win/AltGr 不误拦；按第 6.1 节的模式矩阵复测 wwufme、尾 pending b 与同一组词内的即时模式切换。
 5. fake COM回归与真实宿主结果分开记录；不得声称全局抢键或所有应用行为已验证。
 
@@ -17,10 +20,10 @@
 |---|---|
 | 当前工作区 | F:/DSH/WorkSpace/nova-upstream-locator |
 | 分支 | feat/letter-jump-upstream |
-| 本轮开始 HEAD | dd71c316135c720a737715abdb09ea6b60449406；随后工作树有多代理未提交改动 |
+| 本轮开始 HEAD | dd71c316135c720a737715abdb09ea6b60449406（历史起点） |
 | 官方基线 | nova @ 37e3628a46896d6776471246630daf16d79a55ed；官方默认分支叫 nova，用户称 main/主线 |
 | 本地分层提交 | 992d32ec7756738779ba2fe323894c90f4d7af74：定位核心、焦点适配与测试；e92adff：设置与文档 |
-| 本轮工作树 | 含多代理未提交修改；主线程汇总验收后由 CI 代理提交、推送精确 commit 并触发 1.0.5.10-locator 测试包 CI；用户已授权 |
+| 当前源码 HEAD | 2fb519472f9481600659aa7ad70668fa2413adeb；已提交、推送并通过 run 48233932238，来源清单绑定同一 HEAD/run；本次仅更新文档 |
 | TSF 当前状态 | 生产回调、Alt stale latch 和动态候选集合已冻结；x64/x86 route、boundary、core、focus 回归及 x64 真实 Rime 通过；真实 Windows 宿主未测 |
 | 旧工作区 | F:/DSH/WorkSpace/nova-windows，feat/ctrl-letter-navigation @ 3d1d284ec1ceb316640d142eb719762dbb426780；旧现场保留 |
 
@@ -141,9 +144,19 @@ Preserved不提供按键消息号、lParam、keyup或重复标记，无法可靠
 ### 2026-12-09 当前验收状态
 
 - 官方基线 `37e3628a46896d6776471246630daf16d79a55ed` 是当前 HEAD 祖先。安装数据契约 12 项中 3 项因 Win32 AUX/symlink 环境跳过，其余通过；打包、安装与设置 smoke 的 PowerShell parser 通过。这些是数据/静态证据。
-- x64 与 x86 完整本地回归：route runner 7 tests 各通过；boundary Harness 均通过；locator core 各 335 checks、0 failures；双候选集合 helper、官方 Alt 转换各 8/8、focus runner 7 tests 均通过。x86 boundary 首次由 Python 启动子进程遭 360 `WinError 5`，重编并直接运行同一架构 exe 后通过。
+- x64 与 x86 完整本地回归：route 用例矩阵与 boundary Harness 均通过；locator core 各 335 checks、0 failures；双候选集合 helper PASS；官方 Alt 转换各 8 checks passed；focus Python 各 7 tests passed。route 是用例矩阵，不是 unittest 的 7 tests。x86 boundary 首次由 Python 启动子进程遭 360 `WinError 5`，重编并直接运行同一架构 exe 后通过。
 - 隔离真实 Rime `rime.dll` x64：37,173 checks、0 failures；覆盖 `wwufme` mode0/1/2 与 Ctrl/Alt/Ctrl+Alt 的落点、音节焦点和同会话切换。日志提示缺失 `nova_wx.dict.yaml` 源文件，但随后加载已核对的预编译 shared data；没有声称从词典源码完整重建。x86 完成 engine test 编译检查，未运行 x86 Rime。
-- 未构建完整 IME 安装包、未运行 GitHub-hosted 安装/settings smoke、未安装/注册本机 IME，也未做真实 Chrome/记事本键盘验收；这些由本次精确提交触发的 1.0.5.10-locator CI 和用户实测完成。
+- 本次 CI 完整构建、构建出的 Rime 验证和安装/settings smoke 全部通过。[安装烟测收据](<F:/DSH/WorkSpace/nova-upstream-locator/.cache/ci-48233932238-download/Nova-build-logs-48233932238-1/logs/install-smoke.json>) 为 passed：一次性 GitHub-hosted runner 静默安装退出码 0，核验 121 个数据文件、7 个原生二进制及 HKLM32 注册；服务退出码 0，无安装服务进程残留。未覆盖实际应用输入 UI、注销、重启或卸载。
+- [设置烟测收据](<F:/DSH/WorkSpace/nova-upstream-locator/.cache/ci-48233932238-download/Nova-build-logs-48233932238-1/logs/settings-ui-smoke.json>) 为 passed、369 checks，覆盖真实设置窗口、可见控件及客户区边界、下拉项、默认值、保存处理和重开持久化；不验证候选导航或视觉像素。没有在本机安装/注册 IME；Chrome/记事本物理键盘及 Alt 系统边沿菜单仍待用户复测，自动回调模型不能保证每个宿主。
+
+本次已下载的[来源清单](<F:/DSH/WorkSpace/nova-upstream-locator/.cache/ci-48233932238-download/Nova-1.0.5.10-locator-2fb519472f9481600659aa7ad70668fa2413adeb/BUILD-SOURCES.json>) 绑定上述源码 HEAD 与 CI run，安装包和清单哈希与安装收据一致：
+
+| 产物字段 | 已核对值 |
+|---|---|
+| 安装包版本 / PE 版本 | `1.0.5.10-locator` / `1.0.5.10` |
+| 安装包大小 | `164858226` bytes |
+| 安装包 SHA-256 | `7db90e9e6554617776cac832be1452443c2086faaf090d719ff4b48be1db1955` |
+| 来源清单 SHA-256 | `98cdc1cf0ec18b4145de0772d7cfefe4e29a1e4aeb5c83bd749e26a738a95197` |
 
 以下为历史记录，不是本轮重跑结果：
 
@@ -171,13 +184,12 @@ python -B -I nova/tests/run_letter_focus_tests.py
 
 剩余验收：
 
-1. 在满足官方依赖的可丢弃环境做完整TSF/服务端/设置构建与smoke，并将产物绑定当前接管提交。当前机器条件不足，不以旧CI替代。
-2. 用户在新进程Chrome/记事本实测组词定位、非组词/英文/关闭恢复应用、Alt菜单、左右修饰键、AltGr、连击及长按。
-3. 未完成上述实测前，不声称全局抢键或所有应用已解决。不得在开发机日常profile安装/注册IME。
+1. 用户在新进程 Chrome/记事本实测组词定位、非组词/英文/关闭恢复应用、Alt 菜单、左右修饰键、AltGr、连击及长按；完整构建与 GitHub-hosted smoke 已由上述 CI 完成。
+2. 未完成上述实测前，不声称全局抢键或所有应用已解决。不得在开发机日常 profile 安装/注册 IME。
 
 ## 10. 排除项与交接状态
 
 - 不恢复“不相关候选混入”修复，不切Supernova，不迁移/搭建插件框架，不重写普通输入状态机。
 - 不默认新增逐键日志；如后续诊断确需opt-in，仅记录匿名类别/状态/调用计数，禁止具体字母、输入、候选、上屏文字；历史用户ZIP不得提交或发布。
 - 旧4个原生trace文件未集成、不属于当前分支；不要顺手引入。
-- 本轮改动限于接管实现、设置、测试和 1.0.5.10-locator CI；不包含 `output/ci-nova-1.0.5.9-locator/`。本地双架构与 x64 真实 Rime 已验收；精确提交、远端 CI 安装/settings smoke 与用户的真实宿主键盘测试仍待完成。
+- 本轮源码改动限于接管实现、设置、测试和 1.0.5.10-locator CI；不包含 `output/ci-nova-1.0.5.9-locator/`。本地双架构与 x64 真实 Rime 已验收；精确提交及远端 CI 安装/settings smoke 全部完成，产物已下载核验。仅真实宿主物理键盘和 Alt 菜单仍待用户复测；本次收尾只更新两篇文档。

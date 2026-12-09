@@ -19,6 +19,13 @@ HARNESS = r'''#include <windows.h>
 #include <cstdlib>
 #include <string>
 #include <initializer_list>
+#include <NovaLetterJumpTrace.h>
+// The Nova trace switch is injected as always off: this harness must not
+// write any trace file and must not read the registry.
+static bool NovaTraceAlwaysOff(void*) { return false; }
+struct NovaTraceAlwaysOffInstall {
+  NovaTraceAlwaysOffInstall() { nova::trace::SetSwitchReader(&NovaTraceAlwaysOff, nullptr); }
+} nova_trace_always_off_install;
 // @POLICY@
 static unsigned configuredModifier=1, configuredScope=0, configuredMode=1;
 namespace nova { static unsigned letter_jump_scope(){return configuredScope;} static unsigned letter_jump_mode(){return configuredMode;} }
@@ -37,6 +44,7 @@ class WeaselTSF {
   nova::tsf::LetterJumpDispatch _novaLetterJumpDispatch;
   bool _novaLetterJumpAltBypass=false;
   WPARAM _novaLetterJumpAltKey=0; bool _novaLetterJumpAltExtended=false;
+  bool _novaLetterJumpAltOwnedPending=false;
   DWORD _novaLetterJumpAppliedModifier=static_cast<DWORD>(-1),_novaLetterJumpAppliedScope=static_cast<DWORD>(-1);
   std::array<bool,26> _novaLetterJumpAppliedLetters{};
   BOOL _novaLetterJumpRegistrationRetry=TRUE;
@@ -44,13 +52,16 @@ class WeaselTSF {
   bool authorizedState=true, disabled=false, updateRevokes=false;
   weasel::Client m_client;
   bool _LetterJumpAuthorized(ITfContext*){return authorizedState&&!disabled;}
+  // The armed predicate is the production weak predicate: focus, composition,
+  // Chinese mode and a usable keyboard. It never looks at the key context.
+  bool _LetterJumpArmed(){return authorizedState&&!disabled;}
   unsigned _LetterJumpPhysicalModifiers(){return physicalModifiers;}
   // PreserveKey lifecycle is exercised with real production methods in the boundary runner.
   void _RefreshLetterJumpPreservedKeys(){++refreshes;}
   void _UpdateComposition(ITfContext*,bool){if(updateRevokes){_novaLetterJumpCandidates={};authorizedState=false;}}
   void _ProcessKeyEvent(WPARAM key,LPARAM,BOOL* eaten){++calls;*eaten=m_client.ProcessKeyEvent(weasel::KeyEvent(static_cast<unsigned>(key-'A'+'a'),configuredModifier==1?4:configuredModifier==2?8:12));}
   const std::array<bool,26>& _LetterJumpLetters() const;
-  void _DispatchLetterJump(ITfContext*,WPARAM,LPARAM);
+  void _DispatchLetterJump(ITfContext*,WPARAM,LPARAM,const char*);
   bool _RouteLetterJumpKey(ITfContext*,WPARAM,LPARAM,BOOL*,bool);
   STDMETHODIMP OnTestKeyDown(ITfContext*,WPARAM,LPARAM,BOOL*);
   STDMETHODIMP OnKeyDown(ITfContext*,WPARAM,LPARAM,BOOL*);
@@ -70,6 +81,17 @@ static void hostDown(WeaselTSF& ime,ITfContext& ctx,unsigned key,LPARAM info,boo
   if(!eaten){++ime.appKeys;return;}
   if(callPreserved){ime._novaLetterJumpOwned[configuredModifier-1][key-'A']=true;GUID guid=LetterJumpGuid(configuredModifier-1,key-'A');ime.OnPreservedKey(&ctx,guid,&eaten);check(eaten,"registered locator Preserved callback not eaten");}
   ime.OnKeyDown(&ctx,key,info,&eaten);check(eaten,"locator Real callback not eaten after accepted Test");
+}
+// The application receives one edge per physical press. The locator route has to
+// report pfEaten for both phases of that press; the application misses the edge
+// only when the IME eats it in every phase. A bare modifier that the locator
+// route leaves alone is not eaten by the ordinary path either, so it reaches
+// the application unchanged.
+static unsigned appPress(WeaselTSF& ime,ITfContext& ctx,WPARAM key,LPARAM info){
+  BOOL testEaten=FALSE,realEaten=FALSE;
+  ime._RouteLetterJumpKey(&ctx,key,info,&testEaten,false);
+  ime._RouteLetterJumpKey(&ctx,key,info,&realEaten,true);
+  return (testEaten&&realEaten)?0u:1u;
 }
 int main(){
   ITfContext ctx;
@@ -134,10 +156,10 @@ int main(){
   configuredScope=1;configuredModifier=2;WeaselTSF all;all.physicalModifiers=2;
   hostDown(all,ctx,'Z',down(0x2c),true);check(all.appKeys==0&&all.m_client.calls==0,"all-A-Z unmatched key is consumed as a no-op");
   configuredScope=0;configuredModifier=2;WeaselTSF alt;alt.physicalModifiers=2;alt._novaLetterJumpCandidates.initials[22]=true;
-  BOOL eaten=FALSE;check(alt._RouteLetterJumpKey(&ctx,VK_MENU,0,&eaten,false)&&!eaten,"Alt down bypasses Rime provisionally");
+  BOOL eaten=FALSE;check(alt._RouteLetterJumpKey(&ctx,VK_MENU,0,&eaten,false)&&eaten,"armed Alt down is eaten by the IME and never shown to the application");
   hostDown(alt,ctx,'W',down(0x11),true);check(alt.appKeys==0&&alt.m_client.calls==1&&alt.m_client.mask==8,"Alt-only lowercase w locates without editor shortcut");
-  check(alt._RouteLetterJumpKey(&ctx,VK_MENU,static_cast<LPARAM>(0x80000000u),&eaten,false)&&!eaten,"Alt up bypasses Rime in Test");
-  alt.authorizedState=false;alt.physicalModifiers=0;check(alt._RouteLetterJumpKey(&ctx,VK_MENU,static_cast<LPARAM>(0x80000000u),&eaten,true)&&!eaten&&alt.m_client.calls==1,"Alt Real key-up stays bypassed after authorization changes");
+  check(alt._RouteLetterJumpKey(&ctx,VK_MENU,static_cast<LPARAM>(0x80000000u),&eaten,false)&&eaten,"armed Alt release is eaten in the Test phase too");
+  alt.authorizedState=false;alt.physicalModifiers=0;check(alt._RouteLetterJumpKey(&ctx,VK_MENU,static_cast<LPARAM>(0x80000000u),&eaten,true)&&eaten&&alt.m_client.calls==1,"eaten Alt release stays eaten after authorization changes");
   // Test -> Real without Preserved is the authoritative route.
   configuredModifier=1;configuredScope=0;WeaselTSF direct;direct.physicalModifiers=1;direct._novaLetterJumpCandidates.initials[22]=true;
   hostDown(direct,ctx,'W',down(0x11),false);check(direct.m_client.calls==1&&direct.appKeys==0,"Test/Real locator path works without Preserved");
@@ -173,26 +195,26 @@ int main(){
   GUID unknown=LetterJumpGuid(0,0);unknown.Data4[7]=99;BOOL unknownEaten=TRUE;unregistered.OnPreservedKey(&ctx,unknown,&unknownEaten);check(!unknownEaten,"unknown GUID is never consumed");
   // Alt bypass stays paired and out of Rime even after authorization changes.
   configuredModifier=2;configuredScope=0;WeaselTSF altPair;altPair.physicalModifiers=2;BOOL altEaten=TRUE;
-  check(altPair._RouteLetterJumpKey(&ctx,VK_MENU,0,&altEaten,false)&&!altEaten,"Alt down bypasses Rime");altPair.authorizedState=false;
-  check(altPair._RouteLetterJumpKey(&ctx,VK_MENU,static_cast<LPARAM>(0x80000000u),&altEaten,true)&&!altEaten&&altPair.m_client.calls==0,"Alt up remains bypassed after authorization loss");
+  check(altPair._RouteLetterJumpKey(&ctx,VK_MENU,0,&altEaten,false)&&altEaten,"armed Alt down is eaten by the IME");altPair.authorizedState=false;
+  check(altPair._RouteLetterJumpKey(&ctx,VK_MENU,static_cast<LPARAM>(0x80000000u),&altEaten,true)&&altEaten&&altPair.m_client.calls==0,"eaten Alt release stays eaten after authorization loss");
   // FALSE Test-up need not be followed by Real-up; a fresh Alt press is a new host event.
   for(unsigned change: {0u,1u,2u}){
     configuredModifier=2;configuredScope=0;configuredMode=1;WeaselTSF staleAlt;staleAlt.physicalModifiers=2;BOOL staleEaten=TRUE;
-    staleAlt.OnTestKeyDown(&ctx,VK_MENU,down(0x38),&staleEaten);check(!staleEaten&&staleAlt._novaLetterJumpAltBypass&&staleAlt.m_client.calls==0,"authorized Alt Test-down bypasses engine");
-    staleAlt.OnTestKeyUp(&ctx,VK_MENU,static_cast<LPARAM>(0xc0380001u),&staleEaten);check(!staleEaten&&staleAlt._novaLetterJumpAltBypass&&staleAlt.m_client.calls==0,"Alt Test-up may finish without Real-up");
+    staleAlt.OnTestKeyDown(&ctx,VK_MENU,down(0x38),&staleEaten);check(staleEaten&&staleAlt._novaLetterJumpAltBypass&&staleAlt.m_client.calls==0,"authorized Alt Test-down is eaten by the IME");
+    staleAlt.OnTestKeyUp(&ctx,VK_MENU,static_cast<LPARAM>(0xc0380001u),&staleEaten);check(staleEaten&&staleAlt._novaLetterJumpAltBypass&&staleAlt.m_client.calls==0,"eaten Alt Test-up may finish without Real-up");
     configuredModifier=change==0?1u:2u;staleAlt.authorizedState=change!=1;staleAlt.disabled=change==2;staleAlt.physicalModifiers=0;
-    staleAlt.OnTestKeyDown(&ctx,VK_MENU,down(0x38),&staleEaten);check(staleEaten&&!staleAlt._novaLetterJumpAltBypass&&staleAlt._novaLetterJumpAltKey==0&&!staleAlt._novaLetterJumpAltExtended&&staleAlt.m_client.calls==1,"fresh bare Alt down clears stale bypass and reaches ordinary handler");
+    staleAlt.OnTestKeyDown(&ctx,VK_MENU,down(0x38),&staleEaten);check(staleEaten&&!staleAlt._novaLetterJumpAltBypass&&staleAlt._novaLetterJumpAltKey==VK_MENU&&!staleAlt._novaLetterJumpAltExtended&&staleAlt.m_client.calls==1,"fresh bare Alt down clears the stale ownership and reaches the ordinary handler");
     staleAlt.OnKeyDown(&ctx,VK_MENU,down(0x38),&staleEaten);check(staleEaten&&staleAlt.m_client.calls==1,"fresh bare Alt Real-down uses ordinary pending guard");
     staleAlt.OnTestKeyUp(&ctx,VK_MENU,static_cast<LPARAM>(0xc0380001u),&staleEaten);check(staleEaten&&staleAlt.m_client.calls==2,"fresh bare Alt up reaches ordinary handler after stale Test-up");
     staleAlt.OnKeyUp(&ctx,VK_MENU,static_cast<LPARAM>(0xc0380001u),&staleEaten);check(staleEaten&&staleAlt.m_client.calls==2,"fresh bare Alt Real-up uses ordinary pending guard");
   }
   configuredModifier=2;WeaselTSF repeatedAlt;repeatedAlt.physicalModifiers=2;BOOL repeatAltEaten=TRUE;
-  repeatedAlt.OnTestKeyDown(&ctx,VK_MENU,down(0x38),&repeatAltEaten);check(!repeatAltEaten&&repeatedAlt._novaLetterJumpAltBypass,"Alt Test-down arms bypass");
-  repeatedAlt.OnKeyDown(&ctx,VK_MENU,down(0x38),&repeatAltEaten);check(!repeatAltEaten&&repeatedAlt._novaLetterJumpAltBypass&&repeatedAlt.m_client.calls==0,"authorized Alt Test/Real down is idempotent");
+  repeatedAlt.OnTestKeyDown(&ctx,VK_MENU,down(0x38),&repeatAltEaten);check(repeatAltEaten&&repeatedAlt._novaLetterJumpAltBypass,"Alt Test-down arms the eaten ownership");
+  repeatedAlt.OnKeyDown(&ctx,VK_MENU,down(0x38),&repeatAltEaten);check(repeatAltEaten&&repeatedAlt._novaLetterJumpAltBypass&&repeatedAlt.m_client.calls==0,"armed Alt Test/Real down is idempotent");
   repeatedAlt.authorizedState=false;repeatedAlt.physicalModifiers=0;
-  check(!repeatedAlt._RouteLetterJumpKey(&ctx,VK_MENU,down(0x38,1,true),&repeatAltEaten,false)&&repeatedAlt._novaLetterJumpAltBypass,"Alt repeat bit30 does not discard existing bypass after authorization loss");
-  repeatedAlt.OnTestKeyUp(&ctx,VK_MENU,static_cast<LPARAM>(0xc0380001u),&repeatAltEaten);check(!repeatAltEaten&&repeatedAlt._novaLetterJumpAltBypass&&repeatedAlt.m_client.calls==0,"same Alt Test-up keeps optional Real-up bypass");
-  repeatedAlt.OnKeyUp(&ctx,VK_MENU,static_cast<LPARAM>(0xc0380001u),&repeatAltEaten);check(!repeatAltEaten&&!repeatedAlt._novaLetterJumpAltBypass&&repeatedAlt.m_client.calls==0,"same Alt Real-up bypasses engine and finishes pairing");
+  check(repeatedAlt._RouteLetterJumpKey(&ctx,VK_MENU,down(0x38,1,true),&repeatAltEaten,false)&&repeatAltEaten&&repeatedAlt._novaLetterJumpAltBypass,"Alt repeat bit30 keeps the eaten ownership after authorization loss");
+  repeatedAlt.OnTestKeyUp(&ctx,VK_MENU,static_cast<LPARAM>(0xc0380001u),&repeatAltEaten);check(repeatAltEaten&&repeatedAlt._novaLetterJumpAltBypass&&repeatedAlt.m_client.calls==0,"same Alt Test-up keeps the ownership for the Real release");
+  repeatedAlt.OnKeyUp(&ctx,VK_MENU,static_cast<LPARAM>(0xc0380001u),&repeatAltEaten);check(repeatAltEaten&&!repeatedAlt._novaLetterJumpAltBypass&&repeatedAlt.m_client.calls==0,"same Alt Real-up is eaten and finishes the pairing");
   configuredModifier=1;configuredScope=0;WeaselTSF denied;denied.physicalModifiers=1;denied._novaLetterJumpCandidates.initials[22]=true;denied.authorizedState=false;hostDown(denied,ctx,'W',down(0x11),false);check(denied.appKeys==1&&denied.m_client.calls==0,"unauthorized chord is not claimed or dispatched");
   configuredModifier=1;configuredScope=0;
   WeaselTSF realOnly;realOnly.physicalModifiers=1;realOnly._novaLetterJumpCandidates.initials[22]=true;BOOL realEaten=FALSE;realOnly.OnKeyDown(&ctx,'W',down(0x11),&realEaten);check(realEaten&&realOnly.m_client.calls==1,"Real-only dispatches once");
@@ -205,6 +227,71 @@ int main(){
   WeaselTSF ordinaryProbe;ordinaryProbe.physicalModifiers=0;ordinaryProbe.OnTestKeyDown(&ctx,'N',down(0x31),&realEaten);ordinaryProbe.OnTestKeyDown(&ctx,'N',down(0x31),&realEaten);ordinaryProbe.OnKeyDown(&ctx,'N',down(0x31),&realEaten);check(ordinaryProbe.m_client.calls==1,"ordinary duplicate Test retains official pending protection");
   WeaselTSF released;released.physicalModifiers=1;released._novaLetterJumpCandidates.initials[22]=true;hostDown(released,ctx,'W',down(0x11),false);released.OnTestKeyUp(&ctx,'W',static_cast<LPARAM>(0xc0110001u),&realEaten);check(realEaten&&released._novaLetterJumpDispatch.held(22),"Test key-up retains debt for Real");released.OnKeyUp(&ctx,'W',static_cast<LPARAM>(0xc0110001u),&realEaten);check(realEaten&&!released._novaLetterJumpDispatch.held(22),"Real key-up clears matching debt");hostDown(released,ctx,'W',down(0x11),false);check(released.m_client.calls==2,"same-tick fresh press after key-up dispatches again");
   configuredModifier=2;WeaselTSF altRelease;altRelease.physicalModifiers=2;altRelease._novaLetterJumpCandidates.initials[22]=true;hostDown(altRelease,ctx,'W',static_cast<LPARAM>(0x20110001u),false);altRelease.physicalModifiers=0;altRelease.OnKeyUp(&ctx,'W',static_cast<LPARAM>(0xc0110001u),&realEaten);check(realEaten&&!altRelease._novaLetterJumpDispatch.held(22),"Alt release clears debt despite changed bit29 context");hostDown(altRelease,ctx,'W',down(0x11),false);check(altRelease.m_client.calls==2,"ordinary W after Alt release is not swallowed by stale token");
+  // ---------------------------------------------------------------------
+  // S1: while the IME is armed the locator chord belongs to the IME only.
+  // The application receives neither the modifier edge nor the letter.
+  configuredModifier=2;configuredScope=0;configuredMode=1;
+  WeaselTSF armed;armed.physicalModifiers=2;armed._novaLetterJumpCandidates.initials[22]=true;
+  unsigned armedEdges=0;
+  armedEdges+=appPress(armed,ctx,VK_MENU,down(0x38));
+  check(armedEdges==0,"an armed Alt down never reaches the application");
+  hostDown(armed,ctx,'W',down(0x11),false);
+  check(armed.appKeys==0&&armed.m_client.calls==1,"the in-set letter is dispatched by the IME and never reaches the application");
+  armedEdges+=appPress(armed,ctx,VK_MENU,static_cast<LPARAM>(down(0x38)|0x80000000u));
+  check(armedEdges==0,"an armed Alt release never reaches the application");
+  check(!armed._novaLetterJumpAltBypass&&armed._novaLetterJumpAltKey==0,"the eaten Alt pairing is finished after the Real release");
+  // S2: not armed, the application keeps the Alt edges exactly as before.
+  configuredModifier=2;configuredScope=0;
+  WeaselTSF unarmed;unarmed.physicalModifiers=2;unarmed.authorizedState=false;unarmed._novaLetterJumpCandidates.initials[22]=true;
+  unsigned openEdges=0;
+  openEdges+=appPress(unarmed,ctx,VK_MENU,down(0x38));
+  openEdges+=appPress(unarmed,ctx,VK_MENU,static_cast<LPARAM>(down(0x38)|0x80000000u));
+  check(openEdges==2,"an unarmed Alt down and release still reach the application");
+  check(!unarmed._novaLetterJumpAltBypass,"an unarmed Alt press is not owned by the IME");
+  // S5: an Alt down eaten by the IME keeps its release when the composition
+  // ends in between: the application never sees a lone release.
+  configuredModifier=2;configuredScope=0;
+  WeaselTSF ended;ended.physicalModifiers=2;
+  unsigned endedEdges=0;
+  endedEdges+=appPress(ended,ctx,VK_MENU,down(0x38));
+  ended.authorizedState=false;ended.physicalModifiers=0;
+  endedEdges+=appPress(ended,ctx,VK_MENU,static_cast<LPARAM>(down(0x38)|0x80000000u));
+  check(endedEdges==0,"an eaten Alt down keeps its release after the composition ended");
+  check(!ended._novaLetterJumpAltBypass,"the eaten Alt pairing ends with the Real release");
+  // S5: Shift, Win and AltGr are never taken by the IME.
+  configuredModifier=2;configuredScope=0;
+  for(unsigned extra: {6u,10u,19u}){
+    WeaselTSF extraAlt;extraAlt.physicalModifiers=extra;
+    check(appPress(extraAlt,ctx,VK_MENU,down(0x38))==1,"Shift, Win and AltGr chords are never taken by the IME");
+  }
+  // S3: scope 0 keeps the in-set letter inside the IME and leaves the rest to
+  // the application; scope 1 consumes every letter.
+  configuredModifier=2;configuredScope=0;
+  WeaselTSF scopeZero;scopeZero.physicalModifiers=2;scopeZero._novaLetterJumpCandidates.initials[22]=true;
+  hostDown(scopeZero,ctx,'W',down(0x11),false);
+  hostDown(scopeZero,ctx,'Z',down(0x2c),false);
+  check(scopeZero.appKeys==1&&scopeZero.m_client.calls==1,"scope 0 eats the in-set letter and leaves the out-of-set letter alone");
+  configuredScope=1;
+  WeaselTSF scopeOne;scopeOne.physicalModifiers=2;
+  hostDown(scopeOne,ctx,'Z',down(0x2c),false);
+  check(scopeOne.appKeys==0&&scopeOne.m_client.calls==0,"scope 1 consumes every letter without reaching the application");
+  configuredScope=0;
+  // S5: left and right Alt are paired with their own release.
+  configuredModifier=2;configuredScope=0;
+  for(WPARAM side: {WPARAM(VK_LMENU),WPARAM(VK_RMENU)}){
+    WeaselTSF oneSide;oneSide.physicalModifiers=2;
+    unsigned sideEdges=0;
+    sideEdges+=appPress(oneSide,ctx,side,down(0x38));
+    sideEdges+=appPress(oneSide,ctx,side,static_cast<LPARAM>(down(0x38)|0x80000000u));
+    check(sideEdges==0,"left and right Alt are eaten completely while armed");
+  }
+  // S3: the Ctrl edge is never taken, the application keeps its Ctrl state.
+  configuredModifier=1;configuredScope=0;
+  WeaselTSF ctrlEdge;ctrlEdge.physicalModifiers=1;ctrlEdge._novaLetterJumpCandidates.initials[22]=true;
+  check(appPress(ctrlEdge,ctx,VK_CONTROL,down(0x1d))==1,"the Ctrl edge is never eaten by the IME");
+  hostDown(ctrlEdge,ctx,'W',down(0x11),false);
+  check(ctrlEdge.appKeys==0&&ctrlEdge.m_client.calls==1,"the Ctrl+letter chord stays inside the IME");
+  configuredModifier=1;configuredScope=0;
   std::puts("PASS: candidate sets, exact modifier routing, Alt latch, callback orders, held repeat");
 }
 '''
@@ -229,16 +316,20 @@ def main():
         "mutant_double":lambda c:c.replace("if (fresh && stillAuthorized)","if ((fresh || _novaLetterJumpDispatch.held(letter)) && stillAuthorized)",1),
         "mutant_authorize":lambda c:c.replace("const bool authorized = _LetterJumpAuthorized(pContext);","const bool authorized = true;",1),
         "mutant_repeat":lambda c:c.replace("if (fresh && stillAuthorized)","if (fresh && stillAuthorized && !(lParam & 0x40000000))",1),
+        # S1: the armed Alt edge must be eaten, not passed to the application.
+        "mutant_alt_eaten":lambda c:c.replace("*pfEaten = TRUE;\n      // Nova trace: the Alt edge was eaten by the IME (pfEaten=1).\n      nova::trace::Decision(\"alt_bypass\", true, false, true);","*pfEaten = FALSE;\n      // Nova trace: the Alt edge was eaten by the IME (pfEaten=1).\n      nova::trace::Decision(\"alt_bypass\", true, false, false);",1),
+        # S5: the release of an eaten Alt down must stay eaten as well.
+        "mutant_alt_release":lambda c:c.replace("if (sameAlt && _novaLetterJumpAltBypass) {","if (false) {",1),
     }
     if args.self_test:
         assert all(mutate(code)!=code for mutate in mutants.values()), "a logical mutation anchor no longer applies"
-        assert "fresh bare Alt down clears stale bypass" in code and "fresh bare Alt up reaches ordinary handler" in code
-        assert "Alt repeat bit30 does not discard existing bypass" in code
+        assert "fresh bare Alt down clears the stale ownership" in code and "fresh bare Alt up reaches ordinary handler" in code
+        assert "Alt repeat bit30 keeps the eaten ownership" in code
         assert "extra or missing Ctrl/Alt/Shift/Win/AltGr" in code
         assert "dynamic miss reaches app, never Rime" in code
         assert "unauthorized chord is not claimed" in code
         assert "wrong-scan key-up cannot release" in code
-        assert "Alt Real key-up stays bypassed after authorization changes" in code
+        assert "eaten Alt release stays eaten after authorization changes" in code
         assert "(0x11,1,true)" in code
         assert "LetterJumpCandidateLetters" in policy and "LetterJumpDispatch" in policy
         assert "mode0 scope0 f/e eaten exactly once with zero app" in code
@@ -247,6 +338,17 @@ def main():
         assert "_novaLetterJumpRaw" not in code and "_novaLetterJumpLetters" not in code
         assert "const std::array<bool, 26>& WeaselTSF::_LetterJumpLetters() const" in code
         assert all(token in code for token in ("Preserved/Test/Real single dispatch", "T/R/P", "scope one miss"))
+        # S1/S5: the armed Alt edge belongs to the IME and never leaks.
+        for token in ("an armed Alt down never reaches the application",
+                      "an armed Alt release never reaches the application",
+                      "an unarmed Alt down and release still reach the application",
+                      "an eaten Alt down keeps its release after the composition ended",
+                      "Shift, Win and AltGr chords are never taken by the IME",
+                      "the Ctrl edge is never eaten by the IME",
+                      "left and right Alt are eaten completely while armed",
+                      "scope 0 eats the in-set letter and leaves the out-of-set letter alone",
+                      "scope 1 consumes every letter without reaching the application"):
+            assert token in code, "missing S1/S5 scenario: " + token
         print("PASS: callback source extraction and scenario presence; no compile or execution")
         return
     compiler=shutil.which("cl")
@@ -254,7 +356,7 @@ def main():
     BUILD.mkdir(parents=True,exist_ok=True);env=os.environ.copy();env.pop("CL",None);env.pop("_CL_",None)
     def compile_run(label,variant,expect_failure):
         cpp=BUILD/(label+".cpp");exe=BUILD/(label+".exe");obj=BUILD/(label+".obj");cpp.write_text(variant,encoding="utf-8")
-        subprocess.run([compiler,"/nologo","/std:c++17","/EHsc","/W4","/WX","/UNDEBUG",str(cpp),"/Fo"+str(obj),"/Fe"+str(exe),"User32.lib"],cwd=ROOT,env=env,check=True,timeout=120)
+        subprocess.run([compiler,"/nologo","/std:c++17","/EHsc","/W4","/WX","/utf-8","/UNDEBUG","/I"+str(ROOT/"include"),str(cpp),"/Fo"+str(obj),"/Fe"+str(exe),"User32.lib","advapi32.lib"],cwd=ROOT,env=env,check=True,timeout=120)
         result=subprocess.run([str(exe)],cwd=ROOT,env=env,timeout=30)
         if expect_failure and result.returncode!=2:raise RuntimeError(label+" did not fail a runtime assertion")
         if not expect_failure and result.returncode!=0:raise subprocess.CalledProcessError(result.returncode,str(exe))

@@ -28,6 +28,13 @@ HARNESS = r'''#include <windows.h>
 #include <vector>
 #include <cstring>
 #include <cstdlib>
+#include <NovaLetterJumpTrace.h>
+// The Nova trace switch is injected as always off: this harness must not
+// write any trace file and must not read the registry.
+static bool NovaTraceAlwaysOff(void*) { return false; }
+struct NovaTraceAlwaysOffInstall {
+  NovaTraceAlwaysOffInstall() { nova::trace::SetSwitchReader(&NovaTraceAlwaysOff, nullptr); }
+} nova_trace_always_off_install;
 #define GetKeyboardState FakeGetKeyboardState
 #define ITfContext FakeITfContext
 #define ITfDocumentMgr FakeITfDocumentMgr
@@ -96,6 +103,7 @@ class WeaselTSF {
   std::array<bool,26> _novaLetterJumpAppliedLetters{};
   BOOL _novaLetterJumpRegistrationRetry=TRUE;
   bool _novaLetterJumpAltBypass=false; WPARAM _novaLetterJumpAltKey=0; bool _novaLetterJumpAltExtended=false;
+  bool _novaLetterJumpAltOwnedPending=false;
   BOOL _novaLetterJumpHasFocus=FALSE, _novaLetterJumpAborted=TRUE;
   com_ptr<ITfContext> _novaLetterJumpContext;
   com_ptr<ITfContext> _pTextEditSinkContext, _pEditSessionContext;
@@ -109,10 +117,11 @@ class WeaselTSF {
   bool _IsKeyboardOpen() { return keyboardOpen; }
   unsigned _LetterJumpPhysicalModifiers();
   bool _LetterJumpAuthorized(ITfContext*);
+  bool _LetterJumpArmed();
   void _RefreshLetterJumpPreservedKeys();
   const std::array<bool,26>& _LetterJumpLetters() const;
   bool _RouteLetterJumpKey(ITfContext*, WPARAM, LPARAM, BOOL*, bool);
-  void _DispatchLetterJump(ITfContext*, WPARAM, LPARAM);
+  void _DispatchLetterJump(ITfContext*, WPARAM, LPARAM, const char*);
   void _UpdateComposition(com_ptr<ITfContext> pContext, bool keyboardInput=false);
   STDMETHODIMP OnPreservedKey(ITfContext*, REFGUID, BOOL*);
   BOOL _InitPreservedKey();
@@ -190,7 +199,7 @@ int main(){
     check(i._novaLetterJumpDispatch.claim(0,nova::tsf::LetterJumpDispatch::Phase::Test,0,nova::tsf::kControl),"seed owned callback state before uninit");
     check(i._novaLetterJumpDispatch.held(0),"seeded callback owns a key before uninit");
     i._UninitPreservedKey();check(i._novaLetterJumpMgr==nullptr,"successful uninit clears manager");
-    check(!i._novaLetterJumpAltBypass&&i._novaLetterJumpAltKey==0&&!i._novaLetterJumpAltExtended,"uninit clears stale Alt pairing");
+    check(!i._novaLetterJumpAltBypass&&i._novaLetterJumpAltKey==0&&!i._novaLetterJumpAltExtended,"uninit clears the stale Alt pairing");
     check(i._novaLetterJumpCandidates.any==std::array<bool,26>{}&&i._novaLetterJumpCandidates.initials==std::array<bool,26>{}&&i._novaLetterJumpAppliedLetters==std::array<bool,26>{},"uninit clears dynamic candidate cache");
     check(!i._novaLetterJumpDispatch.held(0),"uninit clears callback pairing state");
   }
@@ -232,12 +241,12 @@ int main(){
   { ITfThreadMgr t; ITfKeystrokeMgr k; WeaselTSF i; setup(i,t,k);
     configuredOption=8;configuredScope=0;keyboard[VK_CONTROL]=0;keyboard[VK_MENU]=0x80;
     BOOL eaten=TRUE;
-    check(i._RouteLetterJumpKey(&ctx1,VK_MENU,0,&eaten,false)&&!eaten&&i._novaLetterJumpAltBypass&&i._novaLetterJumpAltKey==VK_MENU,"configured Alt down passes with bypass state");
+    check(i._RouteLetterJumpKey(&ctx1,VK_MENU,0,&eaten,false)&&eaten&&i._novaLetterJumpAltBypass&&i._novaLetterJumpAltKey==VK_MENU,"configured Alt down is eaten by the IME and owned");
     const LPARAM up=static_cast<LPARAM>(0x80000000u);
-    eaten=TRUE;check(i._RouteLetterJumpKey(&ctx1,VK_MENU,up,&eaten,false)&&!eaten&&i._novaLetterJumpAltBypass,"Test Alt-up passes and retains state for Real-up");
-    eaten=TRUE;check(i._RouteLetterJumpKey(&ctx1,VK_LMENU,0,&eaten,false)&&!eaten&&i._novaLetterJumpAltBypass&&i._novaLetterJumpAltKey==VK_LMENU,"fresh left-Alt down replaces stale bypass identity");
-    eaten=TRUE;check(!i._RouteLetterJumpKey(&ctx1,VK_MENU,up,&eaten,true)&&i._novaLetterJumpAltBypass,"wrong Alt release cannot clear current bypass");
-    eaten=TRUE;check(i._RouteLetterJumpKey(&ctx1,VK_LMENU,up,&eaten,true)&&!eaten&&!i._novaLetterJumpAltBypass,"matching Real release clears Alt bypass");
+    eaten=TRUE;check(i._RouteLetterJumpKey(&ctx1,VK_MENU,up,&eaten,false)&&eaten&&i._novaLetterJumpAltBypass,"eaten Test Alt-up keeps the ownership for the Real release");
+    eaten=TRUE;check(i._RouteLetterJumpKey(&ctx1,VK_LMENU,0,&eaten,false)&&eaten&&i._novaLetterJumpAltBypass&&i._novaLetterJumpAltKey==VK_LMENU,"fresh left-Alt down replaces the stale ownership identity");
+    eaten=TRUE;check(!i._RouteLetterJumpKey(&ctx1,VK_MENU,up,&eaten,true)&&i._novaLetterJumpAltBypass,"wrong Alt release cannot clear the current ownership");
+    eaten=TRUE;check(i._RouteLetterJumpKey(&ctx1,VK_LMENU,up,&eaten,true)&&eaten&&!i._novaLetterJumpAltBypass&&i._novaLetterJumpAltKey==0,"matching Real release is eaten and clears the ownership");
   }
   // Physical state aggregates left/right sides, rejects extras and AltGr.
   { WeaselTSF i; ITfThreadMgr t;ITfKeystrokeMgr k;setup(i,t,k);
@@ -251,6 +260,36 @@ int main(){
     keyboard[VK_LWIN]=0;keyboard[VK_RMENU]=0x80;check((i._LetterJumpPhysicalModifiers()&nova::tsf::kAltGr)!=0,"AltGr detected");
     check(!nova::tsf::ExactLetterJumpModifier(nova::tsf::kControl,i._LetterJumpPhysicalModifiers()),"AltGr rejected for Ctrl");
     keyboardOk=false;check(i._LetterJumpPhysicalModifiers()==nova::tsf::kWindows,"keyboard-state failure is conservative");keyboardOk=true;
+  }
+  // The armed predicate is the production weak predicate: it never looks at the
+  // key context, so the Alt edge stays owned even when the host delivers it to
+  // another context, and it never swallows Alt when the IME has no candidate box.
+  { ITfThreadMgr t; ITfKeystrokeMgr k; WeaselTSF i; setup(i,t,k);
+    configuredOption=8;configuredScope=0;keyboard[VK_CONTROL]=0;keyboard[VK_MENU]=0x80;
+    check(i._LetterJumpArmed(),"the armed predicate holds while the candidate box is up");
+    i._novaLetterJumpHasFocus=FALSE;check(!i._LetterJumpArmed(),"armed predicate denied without focus");
+    i._novaLetterJumpHasFocus=TRUE;i._novaLetterJumpAborted=TRUE;check(!i._LetterJumpArmed(),"armed predicate denied after an abort");
+    i._novaLetterJumpAborted=FALSE;i._status.composing=FALSE;check(!i._LetterJumpArmed(),"armed predicate denied without a candidate box");
+    i._status.composing=TRUE;i._status.ascii_mode=TRUE;check(!i._LetterJumpArmed(),"armed predicate denied in English mode");
+    i._status.ascii_mode=FALSE;disabled=TRUE;check(!i._LetterJumpArmed(),"armed predicate denied with a disabled keyboard");
+    disabled=FALSE;i._isToOpenClose=TRUE;keyboardOpen=FALSE;check(!i._LetterJumpArmed(),"armed predicate denied with a closed keyboard");
+    i._isToOpenClose=FALSE;keyboardOpen=TRUE;
+    // The Alt edge stays owned even when the host delivers it to another context.
+    i._novaLetterJumpContext=nullptr;
+    check(i._LetterJumpArmed(),"the armed predicate does not depend on the key context");
+    BOOL eaten=FALSE;
+    check(i._RouteLetterJumpKey(&ctx2,VK_MENU,0,&eaten,false)&&eaten,"an Alt edge delivered to another context is still eaten while armed");
+  }
+  // S5: an eaten Alt release survives a composition that ends in between, so the
+  // application never sees a lone release.
+  { ITfThreadMgr t; ITfKeystrokeMgr k; WeaselTSF i; setup(i,t,k);
+    configuredOption=8;configuredScope=0;keyboard[VK_CONTROL]=0;keyboard[VK_MENU]=0x80;
+    BOOL eaten=FALSE;
+    check(i._RouteLetterJumpKey(&ctx1,VK_MENU,0,&eaten,false)&&eaten,"an armed Alt down is eaten");
+    i._novaLetterJumpHasFocus=FALSE;i._novaLetterJumpAborted=TRUE;i._status.composing=FALSE;
+    const LPARAM up=static_cast<LPARAM>(0x80000000u);
+    eaten=FALSE;check(i._RouteLetterJumpKey(&ctx1,VK_MENU,up,&eaten,false)&&eaten,"the eaten Alt release is still eaten after the composition ended");
+    eaten=FALSE;check(i._RouteLetterJumpKey(&ctx1,VK_MENU,up,&eaten,true)&&eaten&&!i._novaLetterJumpAltBypass,"the matching Real release is eaten and finishes the pairing");
   }
   std::puts("PASS: extracted authorization, mode selector, physical modifiers, registration refresh, dispatch, Alt bypass and preserved-key lifecycle");
 }
@@ -284,7 +323,7 @@ def extract(source, name, prefix=r"(?:STDMETHODIMP|bool|unsigned|void|BOOL|GUID)
 def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--self-test",action="store_true");args=ap.parse_args()
     source=SOURCE.read_text(encoding="utf-8-sig");policy=POLICY.read_text(encoding="utf-8-sig")
-    names=("_LetterJumpPhysicalModifiers","_LetterJumpAuthorized","_RefreshLetterJumpPreservedKeys","_InitPreservedKey","_UninitPreservedKey","_DispatchLetterJump","_RouteLetterJumpKey","OnPreservedKey")
+    names=("_LetterJumpPhysicalModifiers","_LetterJumpAuthorized","_LetterJumpArmed","_RefreshLetterJumpPreservedKeys","_InitPreservedKey","_UninitPreservedKey","_DispatchLetterJump","_RouteLetterJumpKey","OnPreservedKey")
     methods="\n\n".join(extract(source,n) for n in names)
     methods+="\n\n"+extract(source,"_LetterJumpLetters",prefix=r"const std::array<bool, 26>& WeaselTSF::")
     methods+="\n\n"+extract(COMPOSITION.read_text(encoding="utf-8-sig"),"_UpdateComposition")
@@ -309,6 +348,6 @@ def main():
     if not compiler: raise ValueError("cl required; run from the selected VS Developer Prompt")
     BUILD.mkdir(parents=True,exist_ok=True); cpp=BUILD/"letter_jump_tsf_boundary.cpp";exe=BUILD/"letter_jump_tsf_boundary.exe"
     cpp.write_text(code,encoding="utf-8");env=os.environ.copy();env.pop("CL",None);env.pop("_CL_",None)
-    subprocess.run([compiler,"/nologo","/std:c++17","/EHsc","/W4","/WX","/UNDEBUG",str(cpp),"/Fo"+str(BUILD/"test.obj"),"/Fe"+str(exe),"User32.lib"],cwd=ROOT,env=env,check=True,timeout=120)
+    subprocess.run([compiler,"/nologo","/std:c++17","/EHsc","/W4","/WX","/utf-8","/UNDEBUG","/I"+str(ROOT/"include"),str(cpp),"/Fo"+str(BUILD/"test.obj"),"/Fe"+str(exe),"User32.lib","advapi32.lib"],cwd=ROOT,env=env,check=True,timeout=120)
     subprocess.run([str(exe)],cwd=ROOT,env=env,check=True,timeout=30)
 if __name__=="__main__":main()

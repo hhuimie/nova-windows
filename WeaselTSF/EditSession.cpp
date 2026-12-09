@@ -1,6 +1,8 @@
 #include "stdafx.h"
 #include "WeaselTSF.h"
 #include "CandidateList.h"
+#include <NovaOptions.h>
+#include <NovaLetterJumpTrace.h>
 #include "ResponseParser.h"
 
 STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
@@ -32,6 +34,12 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
     _inlinePreedit = config.inline_preedit;
     compositionEnded = false;
     if (!commit.empty()) {
+      // Nova trace: 提交（不记录提交内容，只记计数和修饰键掩码）。
+      if (nova::trace::Enabled())
+        nova::trace::Composition(
+            "composition_commit",
+            nova::trace::MaskFromIbus(nova::letter_jump_modifier()),
+            nova::trace::LetterSetSize(_LetterJumpLetters()));
       // For auto-selecting, commit and preedit can both exist.
       // Commit the old TSF composition. If Rime immediately has a new
       // preedit (top-word input), _EndComposition() drops the local pointer

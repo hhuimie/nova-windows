@@ -189,8 +189,10 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   void _UninitPreservedKey();
   void _RefreshLetterJumpPreservedKeys();
   const std::array<bool, 26>& _LetterJumpLetters() const;
-  void _DispatchLetterJump(ITfContext* pContext, WPARAM key, LPARAM keyInfo);
+  void _DispatchLetterJump(ITfContext* pContext, WPARAM key, LPARAM keyInfo,
+                            const char* tracePhase);
   bool _LetterJumpAuthorized(ITfContext* pContext);
+  bool _LetterJumpArmed();
   unsigned _LetterJumpPhysicalModifiers();
   bool _RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
                            LPARAM lParam, BOOL* pfEaten, bool realEvent);
@@ -235,9 +237,15 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   DWORD _novaLetterJumpAppliedScope = static_cast<DWORD>(-1);
   std::array<bool, 26> _novaLetterJumpAppliedLetters = {};
   BOOL _novaLetterJumpRegistrationRetry = TRUE;
+  // Nova 字母定位的 Alt 边沿闩锁。
+  // _novaLetterJumpAltBypass 为真表示：这一次 Alt 按下已经被输入法吞掉
+  // （应用看不到 Alt 的 down/up），因此配对的 up 也必须由输入法吞掉。
+  // _novaLetterJumpAltOwnedPending 为真表示：这一次按下的归属还没被释放，
+  // Real 阶段必须沿用同一判定，不能在一次按下的中途翻转归属。
   bool _novaLetterJumpAltBypass = false;
   WPARAM _novaLetterJumpAltKey = 0;
   bool _novaLetterJumpAltExtended = false;
+  bool _novaLetterJumpAltOwnedPending = false;
 
   com_ptr<ITfContext> _pEditSessionContext;
   std::wstring _editSessionText;

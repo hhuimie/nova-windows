@@ -3,6 +3,8 @@
 #include "EditSession.h"
 #include "ResponseParser.h"
 #include "CandidateList.h"
+#include <NovaOptions.h>
+#include <NovaLetterJumpTrace.h>
 
 /* Start Composition */
 class CStartCompositionEditSession : public CEditSession {
@@ -61,6 +63,12 @@ STDMETHODIMP CStartCompositionEditSession::DoEditSession(TfEditCookie ec) {
 
 void WeaselTSF::_StartComposition(com_ptr<ITfContext> pContext,
                                   BOOL fCUASWorkaroundEnabled) {
+  // Nova trace: 组字开始（只有计数和修饰键掩码，没有输入内容）。
+  if (nova::trace::Enabled())
+    nova::trace::Composition(
+        "composition_start",
+        nova::trace::MaskFromIbus(nova::letter_jump_modifier()),
+        nova::trace::LetterSetSize(_LetterJumpLetters()));
   com_ptr<CStartCompositionEditSession> pStartCompositionEditSession;
   pStartCompositionEditSession.Attach(
       new CStartCompositionEditSession(this, pContext, fCUASWorkaroundEnabled));
@@ -442,6 +450,12 @@ STDMETHODIMP WeaselTSF::OnCompositionTerminated(TfEditCookie ecWrite,
 }
 
 void WeaselTSF::_AbortComposition(bool clear) {
+  // Nova trace: 组字中止（只有计数和修饰键掩码，没有输入内容）。
+  if (nova::trace::Enabled())
+    nova::trace::Composition(
+        "composition_abort",
+        nova::trace::MaskFromIbus(nova::letter_jump_modifier()),
+        nova::trace::LetterSetSize(_LetterJumpLetters()));
   _novaLetterJumpAborted = TRUE;
   _novaLetterJumpContext = nullptr;
   _novaLetterJumpCandidates = {};

@@ -1,0 +1,185 @@
+# Nova 定位故障：本轮真实宿主核实报告
+
+日期：2026-12-09。分支 feat/letter-jump-upstream，HEAD 2fb519472f9481600659aa7ad70668fa2413adeb。
+上一轮交接：[HANDOFF-LOCATOR-HOST-FAILURE.md](<F:/DSH/WorkSpace/nova-upstream-locator/HANDOFF-LOCATOR-HOST-FAILURE.md>)。
+
+## 0. 立场与范围
+
+- 真实宿主**未通过**；CI 成功、模型通过、单元回归全绿都**不构成**问题已解决。
+- 本轮全程**只读**：不改源码、不构建、不安装、不注册/注销 IME、不写注册表、不提交推送、不改本机显示设置。
+- 结论三级标注：【实测】本机直读（注册表/文件/转储/日志）；【源码】代码路径推导（附 file:line）；【未知】需真实宿主 trace 才能判定。
+- 协作方式：除主线程核实外，A/B/C/D 四个子代理分别负责宿主身份与日志缺口、Ctrl+Z/Alt 路由审计、安装设置审计、宿主崩溃转储分析；主线程负责分工与验收。
+
+## 1. 宿主身份：装机件确实就是交付件（排除“旧 DLL”假设）
+
+【实测】子代理 A：
+
+- 安装目录 `C:\Program Files\Nova\nova-1.0.5.10-locator`；卸载注册表 `HKLM\SOFTWARE\WOW6432Node\...\Uninstall\Nova` 显示名「Nova 星语输入法」、版本 `1.0.5.10-locator`。
+- 本分叉把 TSF 前端改名：`C:\WINDOWS\system32\nova.dll`（x64，sha256 `D72295D0…EFA7`）与 `C:\WINDOWS\SysWOW64\nova.dll`（x86，sha256 `3FA5EB80…2964`），与安装目录内 `weaselx64.dll` / `weasel.dll` **逐字节一致**；全机不存在 `WeaselTSF.dll` / `WeaselServer.exe` 这两个文件名。
+- 交付安装器 `Nova-1.0.5.10-locator-installer.exe` sha256 = `7DB90E9E6554617776CAC832BE1452443C2086FAAAF090D719FF4B48BE1DB1955`，与交接文档记录值**一致**，也与 CI 缓存副本一致。
+- 工作树**无源码实验改动**（`git diff` 为空），装机二进制 = 已提交 HEAD `2fb5194`。→ **“装的是旧 DLL/未生效的实验包”这一假设被排除。**
+- PE 版本资源在本分叉构建中**全部为空**（只有 uninstall.exe 有版本），所以版本只能靠安装目录名 + 卸载注册表 + 哈希认定。
+- 机器上还残留 `nova-1.0.5.7-custom` 与 `nova-1.0.5.9-locator` 目录（后者缺 `data`）；14:10 的部署日志显示仍有进程按 1.0.5.9 路径部署并报 `missing input schema: nova`。
+- 桌面上的 `Nova-日志-20261208-1513.zip` 导出自 **1.0.5.7-custom**（旧 Alt 时代构建），对当前故障**无时效价值**。
+
+## 2. 当前生效的定位配置：修饰键是 Ctrl，不是 Alt
+
+【实测】注册表 `HKCU\Software\Nova`，32 位与 64 位视图**一致**：
+
+| 值 | 实测 | 语义（include/NovaOptions.h:272-313） |
+|---|---|---|
+| NovaLetterJumpModifier | 0x4 | 4=Ctrl（默认）；8=Alt；12=Ctrl+Alt；0=关闭 |
+| NovaLetterJumpScope | 0x1 | 1=接管全部 A-Z（无匹配也吞键）；0=只接管当前候选可定位字母（默认） |
+| NovaLetterJumpMode | 0x2 | 2=完整音节后 |
+
+【实测】用户当场确认：设置界面「选项 → 字母定位 → 修饰键」显示的是 `Ctrl（默认）`。
+
+【源码】运行时映射 `WeaselTSF/KeyEventSink.cpp:181-185`：4→kControl、8→kAlt；引擎侧 `RimeWithWeasel/RimeWithWeasel.cpp:329-332` 与 `include/NovaLetterJump.h:34-36` 用同一个注册表值与同一套 IBus 掩码语义，**两层一致**。
+
+### 2.1 直接后果：Alt+字母在本机根本不是定位组合
+
+【源码】`ExactLetterJumpModifier`（include/NovaLetterJumpTSF.h:145-149）要求物理修饰键**精确等于**配置值。配置=kControl 时：
+
+- Alt 键本身：`KeyEventSink.cpp:250-277` 的 altKey 分支要求 `configured & kAlt`，不成立 → 不进入旁路逻辑。
+- 字母键：physical 含 Alt → `KeyEventSink.cpp:312-317` 走“修饰键不匹配”分支 → `pfEaten=FALSE` → **应用照常收到 Alt+字母** → 记事本按标准 Windows 行为激活菜单栏/菜单加速键。
+
+**结论：「记事本 Alt 弹菜单」是当前配置下的必然结果，不是定位代码在 Alt 上的缺陷。**
+
+【实测】旁证：上一轮交接里让用户复测的协议是“小写 **Alt+W** 命中定位不能关闭标签”（HANDOFF-LOCATOR-TAKEOVER.md:13），但本机修饰键自始至终是 Ctrl(4)——**该复测协议建立在未经核实的前提上**；用户从旧 1.0.5.7-custom（Alt 时代）沿用了 Alt 的心智模型。
+
+### 2.2 不是安装器或界面把 Alt 改成了 Ctrl
+
+【确定】子代理 C：
+
+- 全仓库写入这三个值的入口**只有**设置窗口「选项」页三个下拉框（`WeaselDeployer/NovaSettingsWindow.cpp:968-997`），掩码表 `639-665` 一一对应，**无“把 8 写成 4”的映射错误**。
+- 安装器（`output/nova.nsi`）、部署器（`WeaselDeployer/WeaselDeployer.cpp:116`）、升级、卸载**都不写、不删**这三个值；卸载只删 HKLM 键，HKCU\Software\Nova 保留。
+- 界面回显与生效读的是**同一个函数** `nova::letter_jump_modifier()`（界面 `NovaSettingsWindow.cpp:686`，TSF 侧 `KeyEventSink.cpp:182`，引擎侧 `RimeWithWeasel.cpp:332`）→ **“界面显示 Alt 而实际生效 Ctrl”在当前构建不可达**。
+- CI 冒烟 369 checks 覆盖了写入→双视图一致→重开保持；本机 WeaselDeployer.exe 的 sha256 与 CI 受测二进制**同一文件**。
+
+→ 修饰键=4 是**真实用户配置**（从未选中过 Alt、或又选回 Ctrl、或值被删/非法后回退默认）。
+
+## 3. Ctrl+Z：两条互斥路径，以及 scope=1 的结构性副作用
+
+【源码】关键前提：`KeyEventSink.cpp:278` 的判定是 `wParam < 'A' || wParam > 'Z'`，而 **`Z`(0x5A) 落在 A-Z 区间**，所以 **Ctrl+Z 的 wParam 就是字母 Z**，必然被当作定位字母处理。
+
+- 路径 A（授权成立）：`KeyEventSink.cpp:312-317` 修饰键精确匹配通过 → `321-324` authorized（组字中、非 ascii 模式、有焦点、上下文一致）且 scope=1 → allowed 恒真 → **pfEaten=TRUE，应用收不到 Ctrl+Z**；随后 `_DispatchLetterJump`（229-239）把同一按键经 `_ProcessKeyEvent` 送进 Rime，而 `WeaselTSF/KeyEvent.cpp` 的 `ConvertKeyEvent` 依据物理状态带上 `CONTROL_MASK` → **Rime 收到的是 Ctrl+Z，不是字母 z**。
+- 路径 B（授权不成立）：pfEaten=FALSE → **应用收到 Ctrl+Z → 应用自行撤销**（与用户描述“撤销了之前的文字”一致）。
+- 引擎侧还有第二层吞键：`include/NovaLetterJump.h:146-147`，修饰键匹配且有输入但**没有命中字母**时 `targets.empty()` → `return true`（已被 Nova 处理），键不再交给 rime。
+
+【源码】scope=1 + 修饰键=Ctrl 的结构性代价：只要授权成立，**Ctrl+A/C/X/V/S/Z 全部被定位占用**，应用快捷键全部失效；而未组字/英文模式下同一按键又完全放行给应用。用户感知到的“部分应用有问题”正是这两种状态在不同应用/时刻的差异。
+
+【实测】用户口述：Ctrl+Z 在本机 winc 编辑器表现为“撤销了之前的文字”，测试时 IME 有候选 → 更接近**路径 B**（当时授权不成立），但**授权失败的具体子条件尚未区分**（见第 5 节未知项）。
+
+## 4. 日志缺口：确认没有任何“定位专用”运行期日志
+
+【实测】子代理 A + D：
+
+- `HKCU\Software\Nova\LogLevel` **不存在** → 默认 0 → `include/WeaselUtility.h:264-279` 判定 Weasel 的 DEBUG/LOG **全部不落盘**（只走 OutputDebugString）。
+- `nova_ui.log`（F:\DSH\tools\temp\rime.nova，24 KB）关键词命中全 0（letter/jump/locat/modifier/Alt/Ctrl/candidate/initial）→ 其设计只记面板/TSF 生命周期状态（`include/NovaDiagLog.h:2,8` 明写只记句柄/HRESULT/进程名/开关值）。
+- 服务端 glog 里 `nova_jump_before` 属性更新 **2136 次**，证明引擎侧持续产出定位数据，但**只记属性名不记值**，也无法证明 TSF 是否把按键送了进去。
+- 结论：**现有日志无法回答**——按键有没有进 `_RouteLetterJumpKey`、被判否还是被授权吞掉、pfEaten 取值、Preserve/Unpreserve 返回、派发归属与次数、候选集合内容。
+
+## 5. 真实宿主侧还发现了两条与定位无关、但同样真实的故障线
+
+【实测】子代理 D（转储静态解析，脚本见 F:\DSH\WorkSpace\scratch\nova-locator-investigation\）：
+
+| 转储 | 时间 | 异常 | 故障模块 | 判定 |
+|---|---|---|---|---|
+| Notepad2.exe-nova.dll-20261208-151754.264.dmp | 12-08 15:17:54 | 0x80000003 BREAKPOINT | KERNELBASE!DebugBreak | 返回地址在 **D2D1Debug3.dll**；栈上原文 `Memory leaks detected.` |
+| msedgewebview2.exe-nova.dll-20261209-134419.568.dmp | 12-09 13:44:19 | 0x80000003 | KERNELBASE!DebugBreak | 同上，栈上 nova.dll 地址全在 RSP 之下（残留帧） |
+| taskmgr.exe-nova.dll-20261209-143725.21476.dmp | 12-09 14:37:25 | 0xC0000005 | **SogouTSF.ime**+0xB54EC | 空虚表解引用；宿主同时加载搜狗/搜狗拼音 |
+| NovaServer.exe.*.dmp ×7 | 12-08 15:06~21:11、12-09 14:10 | 0x80000003 | KERNELBASE 同 RVA | 同一 DebugBreak 机制，栈帧不涉及 rime.dll |
+
+【推断，高置信】断点崩溃的真因是 Nova 自己的 D2D 调试层：`WeaselUI/d2d.cpp:73` 以 `D2D1_DEBUG_LEVEL_INFORMATION` 创建 D2D 工厂，把 `D2D1Debug3.dll` 调试层拉进宿主进程；Nova 候选窗体（建在宿主进程内）一旦有 D2D 对象泄漏，调试层即 `DebugBreak()` **直接打死宿主**。时间线吻合：Notepad2 在 Nova 候选窗体弹出后 **3.6 秒**崩溃（12-08 15:17:50.660 → 15:17:54.264）——**正是用户 12-08 记事本实测时段**。
+
+【实测】另外本机同时安装 **搜狗拼音输入法 8.9C** 与 **豆包输入法 1.1.3.7**；taskmgr 的崩溃点就在 SogouTSF.ime → **多输入法共存是“部分应用行为不一致”的现实混淆项**。
+
+【实测】winc（12-08 15:18:09 弹出过 Nova 候选窗体）**没有转储** → winc 的 Ctrl+Z 现象**不是崩溃**，转储无法解释它。
+
+## 6. 结论与仍未判定项
+
+### 6.1 本轮已确证
+
+1. 装机件就是交付件（哈希三重一致），排除旧 DLL 误判。
+2. 修饰键实测为 **Ctrl(4)**，用户界面亦显示 Ctrl（默认）→ **Alt+字母从来不是定位组合**；“记事本 Alt 弹菜单”是配置导致的必然结果，且上一轮 Alt+W 复测协议前提有误。
+3. 安装器/部署器/界面**没有**把 Alt 改写成 Ctrl 的缺陷；该值是真实用户配置。
+4. 定位链路**没有任何专用运行期日志**，LogLevel 未开、nova_ui.log 按设计不含定位信息 → 取证缺口确认存在。
+5. 真实宿主确有**硬故障**：Notepad2 与 msedgewebview2 被 Nova 拉入的 D2D 调试层 `DebugBreak` 打死（候选窗体 D2D 泄漏）；另有 7 次服务器侧同类崩溃。
+6. 本机存在**三个中文输入法**（Nova / 搜狗 8.9C / 豆包），taskmgr 的崩溃点在 SogouTSF.ime → 应用间行为差异的现实混淆项。
+7. scope=1 + Ctrl 在**授权成立**时会在两层吞掉 Ctrl+A/C/X/V/S/Z，未组字时又完全放行 → 应用间/时刻间观感不一致，属结构性副作用。
+
+### 6.2 仍未判定（需真实宿主证据）
+
+- 用户 12-08/12-09 的 Alt+字母是否进过 `_RouteLetterJumpKey`；若进了，是被 `ExactLetterJumpModifier` 判否还是走了别的分支。
+- Ctrl+Z 在 winc 中“应用自行撤销”当刻的授权结果与失败子条件（`_LetterJumpAuthorized` 的 6 个条件：焦点、aborted、上下文一致、composing、ascii 模式、键盘可用）。
+- 候选集合（`nova_jump_before` 的实际值）是否正确；是否存在**上下文顶层校验**（`KeyEventSink.cpp:219-222` 要求 `GetTop()==pContext`）在某些宿主上恒不成立。
+- 宿主是否曾收到过被吞的字母（scope=1 下“无匹配也吞键”是否真的不泄漏）。
+- 12-08 15:13 的桌面日志导出来自 1.0.5.7-custom，对本次故障无效。
+
+### 6.3 建议的下一步（**均需用户授权后才执行**）
+
+1. **零成本配置实验（不改代码）**：把「修饰键」改为 **Alt**、「接管范围」改回 **0（跟随定位方式）**，重测记事本/Notepad2 与 winc。预测：Alt+字母会真的开始定位；**菜单栏仍会弹出**（见 6.4 的设计缺陷）；Ctrl+Z 不再被定位占用。
+2. **修 D2D 调试层缺陷**：`WeaselUI/d2d.cpp:73` 的 `D2D1_DEBUG_LEVEL_INFORMATION` 降为 `NONE`，重打包——这是目前唯一能直接消除“宿主被断点打死”的改动（属代码变更+重出包）。
+3. **若 1 之后定位仍不工作**：新增**默认关闭、只记匿名类别/计数**（修饰键掩码、是否命中候选集合、pfEaten、派发归属，不记字母/文本/候选）的 TSF trace 并重出包——现有构建没有任何等价物。
+4. **清理多输入法干扰**：为受控复现暂时停用搜狗/豆包或移出 IME 列表（改本机设置，需用户明确同意）。
+
+### 6.4 已可确定的设计缺陷（与配置无关）
+
+即使把修饰键改成 Alt，**记事本的菜单栏仍会被激活**：Alt 键的 down/up 按设计一律 `pfEaten=FALSE` 并旁路普通 Rime（`KeyEventSink.cpp:250-277`，HANDOFF-LOCATOR-TAKEOVER.md §6.3「Alt 菜单」），应用因此会收到 Alt 边沿并激活菜单；只有命中的字母被吞掉，菜单加速键不触发。这与用户描述的“弹出菜单/菜单栏”完全一致，**需要单独的设计决策**（是否在定位生效时吞掉 Alt 边沿）。
+
+## 7. 产物索引
+
+- 本报告：`F:\DSH\WorkSpace\nova-upstream-locator\INVESTIGATION-2026-12-09.md`（未提交）。
+- 子代理任务书：`F:\DSH\WorkSpace\scratch\nova-locator-investigation\PROMPT-A..D*.md`。
+- 转储解析脚本与 D 报告：`F:\DSH\WorkSpace\scratch\nova-locator-investigation\`（minidump_parse.py、analyze_dumps.py、stack_walk.py、pdata_map.py、imports.py 等 + PROMPT-D-dump-analysis-REPORT.md）。
+- 转储副本：`F:\DSH\WorkSpace\scratch\nova-locator-investigation\dumps\`（原件未改动）。
+
+---
+
+## 8. 追加：子代理 B（Ctrl+Z / Alt 路由审计）收敛结果与对前文的修正
+
+【源码】要点：
+
+1. **Alt 键沿在本机配置下不受定位保护**：`configured & kAlt` 为假（KeyEventSink.cpp:259）⇒ 落 269-276 `return false` ⇒ Alt 键沿被送进 Rime（411/429 行），其 pfEaten 由 `KeyEventSink.cpp:143` 决定。**因此“应用有没有收到 Alt”取决于 Rime 是否消费 Alt_L**，而不是定位器。用户在记事本看到了菜单栏 ⇒ 该次 Rime 未消费 Alt 键沿，应用收到了 Alt。此处前后文一致，但机制归属需修正为“Rime/宿主决定”，不是“定位器旁路”。
+2. **字母键（Alt+字母）**：278-279 之后 `ExactLetterJumpModifier(kControl, kAlt)` 为假 ⇒ 走 312-318 的 313-315 分支 ⇒ **`*pfEaten=FALSE; return true;`** ⇒ 字母既不被 IME 吃掉，也**不再下发 Rime**，直接下放宿主。
+3. **Ctrl+Z 三种情形**（`VK_Z=0x5A` 落在 `['A','Z']` 内，全仓无 Z 特判，与 Ctrl+A 完全同型）：
+   - 组字中且 authorized：322-324 ⇒ **pfEaten=TRUE，IME 吃掉，应用收不到**；若 `Z` 不在 mode=2 候选首字母集，`_DispatchLetterJump` 在 231-233 早退 ⇒ “吃了但无动作”（静默失效）。
+   - 未组字 / 英文模式：authorized=false ⇒ 324 得 FALSE ⇒ 325-326 提前 return ⇒ **无人吃掉，应用收到**（副作用：不再下发 Rime）。
+   - 组字结束、preserved key 仍注册：无 `held('Z')` 残留且 `_status.composing` 已更新 ⇒ `OnPreservedKey` 保持 FALSE、491-492 提前返回 ⇒ **应用收到**；但若提交响应尚未被客户端解析（`Composition.cpp:415-417` 用 `TF_ES_ASYNCDONTCARE`）或 `held('Z')` 残留 ⇒ 493 置 **TRUE，IME 吃掉且不派发**。
+4. **preserved key 残留**：调用点全集 = KeyEventSink.cpp:244（每个键事件）、386（OnSetFocus）、474（OnPreservedKey）、552（_UninitPreservedKey）、EditSession.cpp:22（每次服务器响应/编辑会话结束，**含 commit**）、Composition.cpp:449（_AbortComposition，**取消路径**）、Compartment.cpp:277、ThreadMgrEventSink.cpp:16/36/43、WeaselTSF.cpp:225。**永久残留不可能**（提交/取消/焦点切换/停用四条路径都使 wanted 归 0 并进入 352-374 注销循环）；**窗口性残留可能**（异步编辑会话延迟窗口、`UnpreserveKey` 失败置 `_novaLetterJumpRegistrationRetry`）。
+5. **争议点（需实测，不下结论）**：B 认为“注册 preserved key 本身不会夺走应用快捷键，只有 sink 在 `OnPreservedKey` 置 `pfEaten=TRUE` 才吃掉”；而 MSDN 对 `ITfKeystrokeMgr::PreserveKey` 的措辞是“使该键不能被应用处理”。两者不一致 ⇒ 只能靠宿主对照实验判定，不能靠引文档定论。
+
+### 8.1 子代理 B 的可证伪假设（按可能性）与各自最小证据
+
+| # | 假设 | 触发条件 | 最小宿主证据 |
+|---|---|---|---|
+| H1 | Alt 键沿失去旁路保护 | Ctrl 配置下 259 条件为假 | 仅改注册表 modifier=8 的对照（不改代码） |
+| H2 | scope=1 + Ctrl 使组字中所有 Ctrl+字母被吃 | 组字中 | 按“是否组字”分桶的 pfEaten=TRUE 计数 |
+| H3 | `LetterJumpDispatch` 残留（held('Z') 未配对） | keyup 未送达 | 按字母索引的 down/up 未配对匿名计数 + “第一次无效第二次有效” |
+| H4 | 提交→DoEditSession 异步窗口内 authorized 仍为真 | 紧贴提交后 | “提交完成”与“preserved 注销完成”的间隔分布 |
+| H5 | 宿主不是 TSF 宿主 | 该宿主不走 TSF | 按宿主进程分组的 sink 调用计数（0 次即证实） |
+| H6 | 宿主自身绑定/焦点问题 | — | 同宿主不加载 Nova 时的 Ctrl+Z 对照 |
+
+【无法判定】Rime 是否消费 Alt_L、宿主是否走 TSF、提交→注销真实延迟、`held` 是否真残留、`OnPreservedKey` 实际触发次数与 pfEaten 取值 —— 均需匿名计数/时间戳/对照证据。
+
+## 9. 本轮已落地的代码改动（待出包）
+
+用户新规格：**有候选框时定位快捷键完全归输入法**（修饰键边沿与字母都不下发应用，应用不得弹菜单或抢加速键）；无候选框时行为不变；修饰键/范围/模式按用户设置。
+
+| 改动 | 文件 | 内容 |
+|---|---|---|
+| D2D 调试级别 | `WeaselUI/d2d.cpp` | `D2D1_DEBUG_LEVEL_INFORMATION` → `D2D1_DEBUG_LEVEL_NONE`。子代理 F 用最小探针复现：info 级别下 `d2d1debug3.dll` 被载入并在候选窗体绘制时 `DebugBreak`（异常码 0x80000003，与用户转储一致），NONE 级别下该 DLL **根本不被载入**，全部释放顺序干净退出。 |
+| 快捷键归属 | `WeaselTSF/KeyEventSink.cpp` / `WeaselTSF/WeaselTSF.h` | 新增 `_LetterJumpArmed()`（只看输入法自身状态：焦点/组字/英文模式/键盘可用，**不依赖按键 context**）；重写 altKey 分支：武装时 Alt 的 down/up 一律 `pfEaten=TRUE`（应用看不到 Alt → 不弹菜单），配对 up 用闩锁保证不会单独漏给应用；未武装时行为与改动前逐字一致。 |
+| 匿名诊断 trace | `include/NovaLetterJumpTrace.h`（新）+ 4 个挂钩点 | 默认关闭（`HKCU\Software\Nova\NovaLetterJumpTrace=1` 才开，3 秒内生效）；只记事件类别/修饰键掩码/布尔/计数/候选集合**个数**，**不记字母、扫描码、文本、候选内容**；输出 `%TEMP%\rime.nova\nova_letter_trace.log`（按宿主进程分文件，`proc=` 标明是哪个应用）。 |
+| 测试 | `nova/tests/` | 新增 `run_letter_jump_trace_test.py`（含隐私断言：特征字母 Q/J/X 既不出现在文件里，也装不进任何字段）；扩展 `run_letter_jump_tsf_test.py`（新增宿主 `appPress()` 模型 + S1/S2/S3/S5 场景 + 2 个变异体锚点）与 `run_letter_jump_tsf_boundary_test.py`（抽取真实 `_LetterJumpArmed` 逐项否证）。 |
+| CI | `.github/workflows/nova-installer.yml`、`nova/win-setup/package-installer.ps1` | 版本升到 **1.0.5.11-locator / 1.0.5.11**；source-tests 与 Windows 回归都加入 trace 自测/实测。 |
+
+【实测】主代理验收：x64 与 x86 双架构 `run_official_tsf_input_test.py` / `run_letter_jump_tsf_test.py` / `run_letter_jump_tsf_boundary_test.py` / `run_letter_jump_trace_test.py` **四个全部 RC=0**（宿主路由里的 6 个 FAIL 是变异体必须被杀死的预期输出）。四个官方回调 `OnTestKeyDown/OnKeyDown/OnTestKeyUp/OnKeyUp` 逐字未变（与上游 37e3628 基线逐字节比对通过）。
+
+【未知】整包编译只能由 CI 证明（本机无 boost 头）；真实宿主行为必须装新包后复测，**本轮尚未验收**。
+
+## 10. 本轮遗留与下一会话入口
+
+- 本报告与全部产物**均未提交**（工作树：`M HANDOFF-LOCATOR-TAKEOVER.md`、`M LETTER-LOCATOR-PATCH.md`、`?? HANDOFF-LOCATOR-HOST-FAILURE.md`、`?? INVESTIGATION-2026-12-09.md`、两个未跟踪 output 目录）。
+- 真实宿主验收状态：**仍未通过**。
+- 下一会话入口：先读本文第 2 节（配置事实）、第 6.3 节（待授权动作）、第 8.1 节（可证伪假设与最小证据）。

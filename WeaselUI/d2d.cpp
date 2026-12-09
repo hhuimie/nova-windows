@@ -70,7 +70,12 @@ HRESULT DeviceResources::EnsureInitialized() {
       reinterpret_cast<void**>(dxFactory.ReleaseAndGetAddressOf()));
   if (FAILED(hr))
     return hr;
-  D2D1_FACTORY_OPTIONS const options = {D2D1_DEBUG_LEVEL_INFORMATION};
+  // Do NOT raise the D2D debug level here. The D2D debug layer
+  // (d2d1debug3.dll) raises a DebugBreak() for any D2D object it still
+  // sees outstanding, and that break terminates the whole host process
+  // (the weasel panel is created inside the host app). Keep this at
+  // D2D1_DEBUG_LEVEL_NONE so the debug layer is never loaded.
+  D2D1_FACTORY_OPTIONS const options = {D2D1_DEBUG_LEVEL_NONE};
   hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, options,
                          d2Factory.ReleaseAndGetAddressOf());
   if (FAILED(hr))
