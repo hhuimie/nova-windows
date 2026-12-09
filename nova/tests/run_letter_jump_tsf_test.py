@@ -471,7 +471,23 @@ int main(){
      check(appReplay(t,ctx,chord)==4,"the application receives the complete chord on either side");
    }}
   configuredModifier=2;configuredScope=0;
-  std::puts("PASS: candidate sets, exact modifier routing, Alt latch, callback orders, held repeat");
+  // 同一个字母的债务陈旧后,新的一次按下必须重新派发,不能被静默吞掉。
+  // 复现现场:抬起丢失(实现里只认扫描码匹配的抬起),用户隔一会儿再打同一个字母。
+  {
+    configuredModifier=1;configuredScope=0;configuredMode=2;
+    WeaselTSF reclaim;reclaim.physicalModifiers=1;reclaim._novaLetterJumpCandidates.initials[22]=true;
+    reclaim._novaLetterJumpOwned[0][22]=true;BOOL reclaimEaten=FALSE;
+    reclaim.OnPreservedKey(&ctx,LetterJumpGuid(0,22),&reclaimEaten);
+    check(reclaimEaten&&reclaim.m_client.calls==1,"Preserved hit dispatches and keeps the debt");
+    check(reclaim._novaLetterJumpDispatch.held('W'-'A'),"eaten down keeps its debt while no release arrives");
+    // 抬起丢了、用户已经松手:接下来的普通打字绝不能被残留债务吞掉。
+    reclaim.physicalModifiers=0;
+    hostDown(reclaim,ctx,'W',down(0x11),false);
+    // 松手后的普通打字必须重新进入正常输入路径:要么被引擎当普通输入吃下
+    // (calls+1),要么进应用 —— 无论哪种,都不能"既不派发也不上屏"地消失。
+    check(reclaim.m_client.calls==2||reclaim.appKeys==1,"plain W after a lost release is not swallowed by the stale debt");
+  }
+  std::puts("PASS: candidate sets, exact modifier routing, Alt latch, callback orders, held repeat, stale debt reclaim");
 }
 '''
 
@@ -574,3 +590,12 @@ def main():
         subprocess.run([compiler,"/nologo","/std:c++17","/EHsc","/W4","/WX","/utf-8","/UNDEBUG","/I"+str(ROOT/"include"),str(cpp),"/Fo"+str(obj),"/Fe"+str(exe),"User32.lib","advapi32.lib"],cwd=ROOT,env=env,check=True,timeout=120)
         result=subprocess.run([str(exe)],cwd=ROOT,env=env,timeout=30)
         if expect_failure and result.returncode!=2:raise RuntimeError(label+" did not fail a runtime assertion")
+        if not expect_failure and result.returncode!=0:raise RuntimeError(label+" failed: see stderr above")
+    # 基线必须先通过,再让每个逻辑变体各自失败一次:变体不失败说明断言没覆盖到。
+    compile_run("host_route",code,False)
+    for label,mutate in mutants.items():compile_run(label,mutate(code),True)
+    print("PASS: host route regression (base compiled and executed, "+str(len(mutants))+" mutants rejected)")
+
+
+if __name__ == "__main__":
+    main()

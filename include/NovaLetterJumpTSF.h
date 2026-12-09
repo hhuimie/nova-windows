@@ -190,6 +190,7 @@ class LetterJumpDispatch {
     }
     event = {};
     event.active = true;
+
     event.test = phase == Phase::Test;
     event.real = phase == Phase::Real;
     event.preserved = phase == Phase::Preserved;
@@ -198,6 +199,13 @@ class LetterJumpDispatch {
     return true;
   }
   bool held(unsigned letter) const { return events_[letter].active; }
+  // 这次按键是不是和记着的那次同一个物理键(扫描码/扩展位一致)。
+  // 路由用它区分「同一次按下的第二阶段」和「真的又按了一次」——
+  // 后者绝不能吞,否则快速连打同一个字母就会丢字。
+  bool sameKey(unsigned letter, std::uint32_t keyInfo) const {
+    const Event& event = events_[letter];
+    return event.active && (!event.hasKeyInfo || SameKey(event.keyInfo, keyInfo));
+  }
   unsigned modifier(unsigned letter) const { return events_[letter].modifier; }
   bool paired(unsigned letter, Phase phase, std::uint32_t keyInfo) const {
     const Event& event = events_[letter];

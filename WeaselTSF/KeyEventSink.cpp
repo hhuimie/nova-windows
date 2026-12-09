@@ -501,6 +501,9 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
     return false;
   }
   const unsigned letter = static_cast<unsigned>(wParam - 'A');
+  // 已被吞掉按下的「债务」多久算陈旧:同一次按下的两段在微秒级内到齐,
+  // 而人类再按一次至少隔几十毫秒。
+  static constexpr unsigned long long kStaleDebtMs = 100;
   if (keyUp) {
     // 补注入吞掉的物理键：它的抬起也必须吞掉（应用已经收到注入的那一份）。
     if (_novaReinject.HoldsKey(static_cast<unsigned>(wParam), modifierExtended,
@@ -526,6 +529,26 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
   if (_novaLetterJumpDispatch.held(letter)) {
     const auto phase = realEvent ? nova::tsf::LetterJumpDispatch::Phase::Real
                                  : nova::tsf::LetterJumpDispatch::Phase::Test;
+    const std::uint32_t keyInfo = static_cast<std::uint32_t>(lParam);
+    // 债务只属于「同一次按下」:同一个物理键,而且当时按住的那个修饰键组合
+    // 现在仍然成立(或这是按住不放产生的重复边沿)。
+    //
+    // 现场证据就是这么漏字的:上一次组合键的抬起丢了,债务还挂着;用户松手后
+    // 再打同一个字母(没有修饰键),旧逻辑把这次普通按键当成那次按下的第二段
+    // 直接吞掉 —— 字就没了。加上「修饰键必须仍然匹配」这条之后,普通打字永远
+    // 不会被残留债务吞掉,而同一次按下的两段(含宿主重复发来的 Test 探测)仍然
+    // 只派发一次。
+    const bool repeatEdge = (keyInfo & 0x40000000u) != 0;
+    const bool continuation =
+        _novaLetterJumpDispatch.sameKey(letter, keyInfo) &&
+        (repeatEdge ||
+         nova::tsf::ExactLetterJumpModifier(
+             _novaLetterJumpDispatch.modifier(letter), physical));
+    if (!continuation) {
+      _novaLetterJumpDispatch.release(letter);
+      nova::trace::Decision("held_stale_reclaim", false, false, false);
+      // 落到下面的「全新按下」判定。
+    } else {
     if (!nova::tsf::ExactLetterJumpModifier(
             _novaLetterJumpDispatch.modifier(letter), physical) &&
         !_novaLetterJumpDispatch.paired(
@@ -548,6 +571,7 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
     nova::trace::Decision("letter_held_branch", stillAuthorized,
                           stillAuthorized, true);
     return true;  // Previously eaten down cannot leak its Real/repeat edge.
+    }
   }
   if (!nova::tsf::ExactLetterJumpModifier(configured, physical)) {
     if (physical & (nova::tsf::kControl | nova::tsf::kAlt)) {
