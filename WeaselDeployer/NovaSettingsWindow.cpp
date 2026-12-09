@@ -44,6 +44,7 @@ enum : int {
   IDC_LETTER_JUMP_MODIFIER = 173,
   IDC_LETTER_JUMP_MODE = 174,
   IDC_LETTER_JUMP_SCOPE = 175,
+  IDC_LETTER_JUMP_PRIORITY = 176,
   IDC_PLUGIN_LIST = 180,
   IDC_PLUGIN_IMPORT = 181,
   IDC_DELETE = 182,
@@ -86,6 +87,7 @@ struct Window {
   HWND toggles[6] = {};
   HWND inline_candidate = NULL, caps_shift = NULL, overview_mode = NULL;
   HWND letter_jump_modifier = NULL, letter_jump_mode = NULL, letter_jump_scope = NULL;
+  HWND letter_jump_priority = NULL;
 
   // 插件页
   HWND list = NULL, details = NULL, problems = NULL;
@@ -699,6 +701,9 @@ void sync_options() {
   }
   const DWORD scope = nova::letter_jump_scope();
   ComboBox_SetCurSel(g->letter_jump_scope, scope);
+  if (g->letter_jump_priority)
+    Button_SetCheck(g->letter_jump_priority,
+                    nova::letter_jump_priority() ? BST_CHECKED : BST_UNCHECKED);
 }
 
 void build() {
@@ -830,11 +835,15 @@ void build() {
   for (const auto& m : kLetterJumpScopes)
     ComboBox_AddString(g->letter_jump_scope, m.label);
   y += 34;
+  g->letter_jump_priority = add(
+      kOptionsPage, L"BUTTON",
+      L"最高优先级模式：临时压过其它全局热键（如 AutoHotkey），默认关",
+      BS_AUTOCHECKBOX | WS_TABSTOP, x, y, wd, 24, IDC_LETTER_JUMP_PRIORITY);
+  y += 28;
   label(kOptionsPage,
         L"未上屏时按修饰键 + 字母定位；重复按同一字母向右循环。\n"
-        L"定位不上屏，仍用数字选字；空格沿用整句上屏。\n"
-        L"默认仅接管当前方式的候选字母；全 A-Z 可选。",
-        x, y, wd, 64);
+        L"定位不上屏，仍用数字选字；空格沿用整句上屏。",
+        x, y, wd, 36);
 
   // 外观：主题选择和编辑器，见 NovaThemeUI.cpp。
   nova_theme_ui::Fonts fonts;
@@ -1013,6 +1022,9 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // 输入法 DLL 每次按 Shift 时读注册表，不用通知服务。
         nova::set_caps_shift_to_chinese(Button_GetCheck((HWND)lp) ==
                                         BST_CHECKED);
+      } else if (id == IDC_LETTER_JUMP_PRIORITY) {
+        // 输入法每次按下修饰键时才读这个开关，不用通知服务。
+        nova::set_letter_jump_priority(Button_GetCheck((HWND)lp) == BST_CHECKED);
       } else if (id == IDC_MANAGE || id == IDC_OPTIONS_MANAGE) {
         select_page(kPluginsPage);
       } else if (id == IDC_PLUGIN_IMPORT) {

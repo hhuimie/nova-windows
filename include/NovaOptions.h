@@ -312,6 +312,21 @@ inline void set_letter_jump_scope(DWORD scope) {
   write_letter_jump(L"NovaLetterJumpScope", scope <= 1 ? scope : 0);
 }
 
+// 最高优先级模式：1 = 允许在有候选框且按下修饰键的那一刻临时安装低层键盘钩子，
+// 把整条组合键在别的全局钩子（例如 AutoHotkey）之前抢过来；0/缺失 = 只用 TSF 路径。
+inline DWORD letter_jump_priority() {
+  DWORD value = 0;
+  for (REGSAM view : {KEY_WOW64_64KEY, KEY_WOW64_32KEY})
+    if (read_letter_jump_view(L"NovaLetterJumpPriority", view, value) &&
+        value <= 1)
+      return value;
+  return 0;
+}
+
+inline void set_letter_jump_priority(DWORD on) {
+  write_letter_jump(L"NovaLetterJumpPriority", on ? 1 : 0);
+}
+
 // 自动展开备选：auto（默认）/ focus_only（仅焦点或辅码）/ off（关闭）。
 inline std::wstring overview_mode() {
   const std::wstring v = reg_string(L"NovaOverviewMode");

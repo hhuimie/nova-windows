@@ -119,6 +119,8 @@ function Open-Settings {
     $modifierCombo = [NovaSettingsSmoke]::GetDlgItem($window, 173)
     $modeCombo = [NovaSettingsSmoke]::GetDlgItem($window, 174)
     $scopeCombo = [NovaSettingsSmoke]::GetDlgItem($window, 175)
+    $priorityToggle = [NovaSettingsSmoke]::GetDlgItem($window, 176)
+    Assert-True ($priorityToggle -ne [IntPtr]::Zero -and [NovaSettingsSmoke]::IsWindowVisible($priorityToggle)) 'Missing visible highest-priority toggle.'
     Assert-True ($combos.Count -eq 4) 'Expected overview plus three locator dropdowns.'
     Assert-True ($combos -contains $modifierCombo -and $combos -contains $modeCombo -and $combos -contains $scopeCombo) 'All locator dropdowns must be visible on the options page.'
     return $window
