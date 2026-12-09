@@ -102,7 +102,8 @@ function Open-Settings {
     } while ([DateTime]::UtcNow -lt $deadline)
     Assert-True ($window -ne [IntPtr]::Zero) 'Settings window did not appear.'
     Assert-True ([NovaSettingsSmoke]::Text($window) -eq 'Nova 星语 设置') 'Wrong settings window title.'
-    Assert-True ([NovaSettingsSmoke]::GetDlgItem($window, 175) -eq [IntPtr]::Zero) 'Input-page locator button should be absent.'
+    $scope = [NovaSettingsSmoke]::GetDlgItem($window, 175)
+    Assert-True ($scope -ne [IntPtr]::Zero -and ![NovaSettingsSmoke]::IsWindowVisible($scope)) 'Locator scope dropdown should be hidden on the input page.'
     $tab = [NovaSettingsSmoke]::GetDlgItem($window, 100)
     Assert-True ([NovaSettingsSmoke]::Send($tab, 0x130B, 0, 0) -eq 0) 'Default page changed unexpectedly.'
     [void][NovaSettingsSmoke]::SetFocus($tab)
@@ -110,15 +111,16 @@ function Open-Settings {
     [void][NovaSettingsSmoke]::Send($tab, 0x101, 0x27, 0)
     Assert-True ([NovaSettingsSmoke]::Send($tab, 0x130B, 0, 0) -eq 1) 'Tab navigation did not select letter settings.'
     $visible = @([NovaSettingsSmoke]::Children($window) | Where-Object { [NovaSettingsSmoke]::IsWindowVisible($_) })
-    foreach ($text in @('字母定位', '修饰键：', '定位方式：')) {
+    foreach ($text in @('字母定位', '修饰键：', '定位方式：', '接管范围：')) {
         Assert-True (@($visible | Where-Object { [NovaSettingsSmoke]::Text($_) -eq $text }).Count -eq 1) "Missing visible label: $text"
     }
     foreach ($control in $visible) { Assert-InClient $window $control }
     $combos = @($visible | Where-Object { [NovaSettingsSmoke]::Class($_) -eq 'ComboBox' })
     $modifierCombo = [NovaSettingsSmoke]::GetDlgItem($window, 173)
     $modeCombo = [NovaSettingsSmoke]::GetDlgItem($window, 174)
-    Assert-True ($combos.Count -eq 3) 'Expected overview plus two locator dropdowns.'
-    Assert-True ($combos -contains $modifierCombo -and $combos -contains $modeCombo) 'Both locator dropdowns must be visible.'
+    $scopeCombo = [NovaSettingsSmoke]::GetDlgItem($window, 175)
+    Assert-True ($combos.Count -eq 4) 'Expected overview plus three locator dropdowns.'
+    Assert-True ($combos -contains $modifierCombo -and $combos -contains $modeCombo -and $combos -contains $scopeCombo) 'All locator dropdowns must be visible on the options page.'
     return $window
 }
 function Close-Settings([IntPtr]$Window) {
@@ -133,7 +135,7 @@ function Select-Option([IntPtr]$Window, [int]$Id, [int]$Index, [string]$Name, [i
     Assert-True ([NovaSettingsSmoke]::Send($combo, 0x14E, $Index, 0) -eq $Index) 'Cannot select dropdown entry.'
     [void][NovaSettingsSmoke]::Send($Window, 0x111, (0x10000 -bor $Id), $combo.ToInt64())
     Assert-True ($script:registry.GetValue($Name, -1) -eq $Expected) "Real save handler did not persist $Name=$Expected"
-    if ($Name -eq 'NovaLetterJumpModifier') {
+    if ($Name -eq 'NovaLetterJumpModifier' -or $Name -eq 'NovaLetterJumpScope') {
         foreach ($view in @([Microsoft.Win32.RegistryView]::Registry32, [Microsoft.Win32.RegistryView]::Registry64)) {
             $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, $view)
             $key = $null
@@ -151,6 +153,7 @@ $script:checks = 0
 $script:process = $null
 $script:registry = $null
 $original = @{}
+$scopeViews = @()
 $result = [ordered]@{ status = 'running'; deployer = $Deployer; sha256 = (Get-FileHash -LiteralPath $Deployer).Hash; checks = 0; error = $null; scope = 'Real settings window, visible controls and client bounds, dropdown contents, defaults, save handlers and reopen persistence. Does not validate candidate navigation or visual pixels.' }
 try {
     $script:registry = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Nova')
@@ -158,28 +161,44 @@ try {
         if ($script:registry.GetValueNames() -contains $name) { $original[$name] = @{ value = $script:registry.GetValue($name); kind = $script:registry.GetValueKind($name) } }
         $script:registry.DeleteValue($name, $false)
     }
+    foreach ($view in @([Microsoft.Win32.RegistryView]::Registry32, [Microsoft.Win32.RegistryView]::Registry64)) {
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, $view)
+        try { $key = $base.CreateSubKey('Software\Nova') } finally { $base.Dispose() }
+        $originalScope = $null
+        if ($key.GetValueNames() -contains 'NovaLetterJumpScope') { $originalScope = @{ value = $key.GetValue('NovaLetterJumpScope'); kind = $key.GetValueKind('NovaLetterJumpScope') } }
+        $scopeViews += @{ key = $key; original = $originalScope }
+    }
+    foreach ($view in $scopeViews) { $view.key.DeleteValue('NovaLetterJumpScope', $false) }
     $window = Open-Settings
     $modifier = [NovaSettingsSmoke]::GetDlgItem($window, 173)
     $mode = [NovaSettingsSmoke]::GetDlgItem($window, 174)
+    $scope = [NovaSettingsSmoke]::GetDlgItem($window, 175)
     $result.modifier_entries = @([NovaSettingsSmoke]::Entries($modifier))
     $result.mode_entries = @([NovaSettingsSmoke]::Entries($mode))
+    $result.scope_entries = @([NovaSettingsSmoke]::Entries($scope))
     Assert-True (($result.modifier_entries -join '|') -ceq 'Ctrl（默认）|Alt|Ctrl+Alt|关闭') 'Wrong modifier entries.'
     Assert-True (($result.mode_entries -join '|') -ceq '任意字母|音节首字母 → 音节前（默认）|音节首字母 → 整个音节后') 'Wrong mode entries.'
+    Assert-True (($result.scope_entries -join '|') -ceq '当前候选可定位字母（其余放行，默认）|全部 A-Z（无匹配也拦截）') 'Wrong scope entries.'
     Assert-True ([NovaSettingsSmoke]::Send($modifier, 0x147, 0, 0) -eq 0) 'Default modifier is not Ctrl.'
     Assert-True ([NovaSettingsSmoke]::Send($mode, 0x147, 0, 0) -eq 1) 'Default mode is not syllable-before.'
+    Assert-True ([NovaSettingsSmoke]::Send($scope, 0x147, 0, 0) -eq 0) 'Default scope is not current mode candidate letters.'
     $values = @(4, 8, 12, 0)
     for ($i = 0; $i -lt 4; $i++) { Select-Option $window 173 $i 'NovaLetterJumpModifier' $values[$i] }
     for ($i = 0; $i -lt 3; $i++) { Select-Option $window 174 $i 'NovaLetterJumpMode' $i }
+    for ($i = 0; $i -lt 2; $i++) { Select-Option $window 175 $i 'NovaLetterJumpScope' $i }
     Close-Settings $window
     $window = Open-Settings
     Assert-True ([NovaSettingsSmoke]::Send([NovaSettingsSmoke]::GetDlgItem($window, 173), 0x147, 0, 0) -eq 3) 'Modifier did not persist after reopen.'
     Assert-True ([NovaSettingsSmoke]::Send([NovaSettingsSmoke]::GetDlgItem($window, 174), 0x147, 0, 0) -eq 2) 'Mode did not persist after reopen.'
+    Assert-True ([NovaSettingsSmoke]::Send([NovaSettingsSmoke]::GetDlgItem($window, 175), 0x147, 0, 0) -eq 1) 'Scope did not persist after reopen.'
     Close-Settings $window
     $script:registry.SetValue('NovaLetterJumpModifier', 99, [Microsoft.Win32.RegistryValueKind]::DWord)
     $script:registry.SetValue('NovaLetterJumpMode', 99, [Microsoft.Win32.RegistryValueKind]::DWord)
+    foreach ($view in $scopeViews) { $view.key.SetValue('NovaLetterJumpScope', 99, [Microsoft.Win32.RegistryValueKind]::DWord) }
     $window = Open-Settings
     Assert-True ([NovaSettingsSmoke]::Send([NovaSettingsSmoke]::GetDlgItem($window, 173), 0x147, 0, 0) -eq 0) 'Invalid modifier did not fall back to Ctrl.'
     Assert-True ([NovaSettingsSmoke]::Send([NovaSettingsSmoke]::GetDlgItem($window, 174), 0x147, 0, 0) -eq 1) 'Invalid mode did not fall back to syllable-before.'
+    Assert-True ([NovaSettingsSmoke]::Send([NovaSettingsSmoke]::GetDlgItem($window, 175), 0x147, 0, 0) -eq 0) 'Invalid scope did not fall back to current mode candidate letters.'
     Close-Settings $window
     $result.status = 'passed'
 } catch {
@@ -198,6 +217,12 @@ try {
             else { $script:registry.DeleteValue($name, $false) }
         }
         $script:registry.Dispose()
+    }
+    foreach ($view in $scopeViews) {
+        try {
+            if ($null -ne $view.original) { $view.key.SetValue('NovaLetterJumpScope', $view.original.value, $view.original.kind) }
+            else { $view.key.DeleteValue('NovaLetterJumpScope', $false) }
+        } finally { $view.key.Dispose() }
     }
     $result.checks = $script:checks
     New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($Receipt)) | Out-Null

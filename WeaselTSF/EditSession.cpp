@@ -13,6 +13,12 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
 
   bool ok = m_client.GetResponseData(std::ref(parser));
 
+  _novaLetterJumpCandidates =
+      ok && _status.composing
+          ? nova::tsf::LetterJumpCandidateLetters(
+                context->nova.tree, context->nova.input, context->nova.qp_raw,
+                context->nova.qp_map)
+          : nova::tsf::LetterJumpCandidateSets{};
   _RefreshLetterJumpPreservedKeys();
   _UpdateLanguageBar(_status);
 

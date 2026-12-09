@@ -298,6 +298,20 @@ inline void set_letter_jump_mode(DWORD mode) {
   write_letter_jump(L"NovaLetterJumpMode", mode <= 2 ? mode : 1);
 }
 
+// 0 跟随定位方式（默认）：任意字母取候选半开范围内全部小写原码字母；音节前/后只取音节首原码。
+// 1 接管全部 A-Z；无匹配也吃键但不移动。模式切换后动态集合即时更新，不改存储值。
+inline DWORD letter_jump_scope() {
+  DWORD value = 0;
+  for (REGSAM view : {KEY_WOW64_64KEY, KEY_WOW64_32KEY})
+    if (read_letter_jump_view(L"NovaLetterJumpScope", view, value) && value <= 1)
+      return value;
+  return 0;
+}
+
+inline void set_letter_jump_scope(DWORD scope) {
+  write_letter_jump(L"NovaLetterJumpScope", scope <= 1 ? scope : 0);
+}
+
 // 自动展开备选：auto（默认）/ focus_only（仅焦点或辅码）/ off（关闭）。
 inline std::wstring overview_mode() {
   const std::wstring v = reg_string(L"NovaOverviewMode");

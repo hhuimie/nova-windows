@@ -7,8 +7,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-if ($Version -ne '1.0.5.9-locator' -or $ViVersion -ne '1.0.5.9') {
-    throw 'Expected the mainline locator acceptance version 1.0.5.9-locator / 1.0.5.9.'
+if ($Version -ne '1.0.5.10-locator' -or $ViVersion -ne '1.0.5.10') {
+    throw 'Expected the mainline locator acceptance version 1.0.5.10-locator / 1.0.5.10.'
 }
 if (!$env:NOVA_ROOT) { throw 'NOVA_ROOT is required' }
 $repo = (Resolve-Path "$PSScriptRoot/../..").Path
@@ -57,7 +57,7 @@ start "" "%~dp0NovaServer.exe"
     } finally { Pop-Location }
     $installer = Join-Path $archives "Nova-$Version-installer.exe"
     $info = (Get-Item -LiteralPath $installer).VersionInfo
-    if ($info.FileMajorPart -ne 1 -or $info.FileMinorPart -ne 0 -or $info.FileBuildPart -ne 5 -or $info.FilePrivatePart -ne 9) {
+    if ($info.FileMajorPart -ne 1 -or $info.FileMinorPart -ne 0 -or $info.FileBuildPart -ne 5 -or $info.FilePrivatePart -ne 10) {
         throw 'Installer does not carry the expected four-part Windows version'
     }
     # Verify raw NSIS names before extraction: 7-Zip would silently rename AUX.tsv.

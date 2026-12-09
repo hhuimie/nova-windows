@@ -43,6 +43,7 @@ enum : int {
   IDC_OVERVIEW_MODE = 172,
   IDC_LETTER_JUMP_MODIFIER = 173,
   IDC_LETTER_JUMP_MODE = 174,
+  IDC_LETTER_JUMP_SCOPE = 175,
   IDC_PLUGIN_LIST = 180,
   IDC_PLUGIN_IMPORT = 181,
   IDC_DELETE = 182,
@@ -84,7 +85,7 @@ struct Window {
 
   HWND toggles[6] = {};
   HWND inline_candidate = NULL, caps_shift = NULL, overview_mode = NULL;
-  HWND letter_jump_modifier = NULL, letter_jump_mode = NULL;
+  HWND letter_jump_modifier = NULL, letter_jump_mode = NULL, letter_jump_scope = NULL;
 
   // 插件页
   HWND list = NULL, details = NULL, problems = NULL;
@@ -653,6 +654,16 @@ constexpr LetterJumpModeOption kLetterJumpModes[] = {
     {2, L"音节首字母 → 整个音节后"},
 };
 
+struct LetterJumpScopeOption {
+  DWORD scope;
+  const wchar_t* label;
+};
+
+constexpr LetterJumpScopeOption kLetterJumpScopes[] = {
+    {0, L"当前候选可定位字母（其余放行，默认）"},
+    {1, L"全部 A-Z（无匹配也拦截）"},
+};
+
 void sync_options() {
   for (size_t i = 0; i < std::size(g->toggles); ++i)
     Button_SetCheck(g->toggles[i], nova::toggle(nova::kToggles[i])
@@ -686,6 +697,8 @@ void sync_options() {
       break;
     }
   }
+  const DWORD scope = nova::letter_jump_scope();
+  ComboBox_SetCurSel(g->letter_jump_scope, scope);
 }
 
 void build() {
@@ -809,10 +822,18 @@ void build() {
   for (const auto& m : kLetterJumpModes)
     ComboBox_AddString(g->letter_jump_mode, m.label);
   y += 34;
+  label(kOptionsPage, L"接管范围：", x, y + 3, 90, 20);
+  g->letter_jump_scope =
+      add(kOptionsPage, WC_COMBOBOXW, L"",
+          CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, x + 96, y, 300, 100,
+          IDC_LETTER_JUMP_SCOPE);
+  for (const auto& m : kLetterJumpScopes)
+    ComboBox_AddString(g->letter_jump_scope, m.label);
+  y += 34;
   label(kOptionsPage,
         L"未上屏时按修饰键 + 字母定位；重复按同一字母向右循环。\n"
         L"定位不上屏，仍用数字选字；空格沿用整句上屏。\n"
-        L"应用可能先截走组合键；有冲突可更换修饰键或关闭。",
+        L"默认仅接管当前方式的候选字母；全 A-Z 可选。",
         x, y, wd, 64);
 
   // 外观：主题选择和编辑器，见 NovaThemeUI.cpp。
@@ -960,6 +981,16 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int sel = ComboBox_GetCurSel(g->letter_jump_mode);
         if (sel >= 0 && sel < (int)std::size(kLetterJumpModes)) {
           nova::set_letter_jump_mode(kLetterJumpModes[sel].mode);
+          notify_server();
+        }
+        return 0;
+      }
+      if (id == IDC_LETTER_JUMP_SCOPE) {
+        if (HIWORD(wp) != CBN_SELCHANGE)
+          break;
+        const int sel = ComboBox_GetCurSel(g->letter_jump_scope);
+        if (sel >= 0 && sel < (int)std::size(kLetterJumpScopes)) {
+          nova::set_letter_jump_scope(kLetterJumpScopes[sel].scope);
           notify_server();
         }
         return 0;

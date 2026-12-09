@@ -196,19 +196,23 @@ static void run_case(RimeApi* api, bool quanpin, unsigned modifier) {
 }
 // The raw caret and the candidate syllable are separate contracts in mode 1.
 static void syllable_focus(RimeApi* api, RimeSessionId session,
-                           size_t length, size_t from, size_t to, unsigned mode) {
-  tree_focus(api, session, length, mode == 1 ? from : to, mode == 1);
+                           size_t length, size_t from, size_t to, unsigned mode,
+                           size_t cursor = static_cast<size_t>(-1)) {
+  if (cursor == static_cast<size_t>(-1)) cursor = mode == 1 ? from : to;
+  tree_focus(api, session, length, cursor, mode == 1);
   const std::string tree = property(api, session, "nova_tree");
   for (const auto& line : split(tree, '\n')) {
     const auto fields = split(line, '\t');
     if (fields[0].find('f') == std::string::npos) continue;
     require(std::stoul(fields[1]) <= from && std::stoul(fields[2]) >= to,
             "focused block misses target syllable: " + tree);
-    // First single-character alternatives must replace the target, even inside a word.
-    const auto alt = split(fields[5], '\x1f');
-    require(alt.size() >= 4 && !alt[0].empty() &&
+    if (mode != 0) {
+      // First single-character alternatives must replace the target, even inside a word.
+      const auto alt = split(fields[5], '\x1f');
+      require(alt.size() >= 4 && !alt[0].empty() &&
                 std::stoul(alt[2]) == to && std::stoul(alt[3]) == from,
-            "first alternative belongs to another syllable: " + tree);
+              "first alternative belongs to another syllable: " + tree);
+    }
   }
 }
 static void layout(RimeApi* api, RimeSessionId session, const fs::path& data,
@@ -250,7 +254,8 @@ static void compose(RimeApi* api, RimeSessionId session, const std::string& id,
 }
 static void jump(RimeApi* api, RimeSessionId session, int letter,
                  unsigned modifier, unsigned mode, size_t raw_target,
-                 size_t from, size_t to) {
+                 size_t from, size_t to,
+                 size_t expected_cursor = static_cast<size_t>(-1)) {
   const std::string code = input(api, session);
   const std::string raw = property(api, session, "nova_qp_raw");
   const std::string map = property(api, session, "nova_qp_map");
@@ -258,7 +263,8 @@ static void jump(RimeApi* api, RimeSessionId session, int letter,
   require(nova::HandleLetterJump(api, session, letter, modifier, modifier, mode),
           "syllable shortcut not consumed");
   candidates(api, session);
-  const size_t cursor = mode == 1 ? from : to;
+  const size_t cursor = expected_cursor == static_cast<size_t>(-1) ?
+      (mode == 1 ? from : to) : expected_cursor;
   require(property(api, session, "nova_cursor") == std::to_string(cursor),
           "wrong code caret: " + property(api, session, "nova_cursor"));
   require(property(api, session, "nova_qp_caret") ==
@@ -274,7 +280,7 @@ static void jump(RimeApi* api, RimeSessionId session, int letter,
               property(api, session, "nova_pins") == pins,
           "jump mutated composition or pins");
   require(api->get_caret_pos(session) == code.size(), "real Rime caret moved");
-  syllable_focus(api, session, code.size(), from, to, mode);
+  syllable_focus(api, session, code.size(), from, to, mode, cursor);
   no_commit(api, session);
   std::printf("PASS mode=%u key=%c modifier=%u raw=%zu code=%zu focus=%zu..%zu\n",
               mode, letter, modifier, raw_target, cursor, from, to);
@@ -294,6 +300,57 @@ static void no_match(RimeApi* api, RimeSessionId session, int letter,
     require(property(api, session, names[i]) == saved[i],
             std::string("no-match changed ") + names[i]);
   no_commit(api, session);
+}
+static void run_xiaohe(RimeApi* api, const fs::path& data, unsigned modifier) {
+  const RimeSessionId session = api->create_session();
+  require(session != 0, "xiaohe create_session failed");
+  try {
+    require(!!api->select_schema(session, "nova"), "xiaohe select_schema failed");
+    layout(api, session, data, "flypy");
+    const std::string flypy_map = "0,0,2,2,4,4,6";
+    compose(api, session, "flypy", "wwufme", "wzufme", flypy_map);
+    require(input(api, session) == "wzufme" &&
+                property(api, session, "nova_qp_map") == flypy_map,
+            "flypy wwufme did not map to natural-code wzufme");
+    no_match(api, session, 'x', modifier, 0);  // No match consumes without changing focus.
+    jump(api, session, 'w', modifier, 0, 1, 0, 2, 1);
+    // Mode 0 accepts every raw letter: f/e are raw chars 3/5, inside code syllables 2..4/4..6.
+    jump(api, session, 'f', modifier, 0, 4, 2, 4);
+    jump(api, session, 'e', modifier, 0, 6, 4, 6);
+    std::printf("PASS flypy wwufme mode=0 modifier=%u raw chars=w/f/e offsets=0/3/5 carets=1/4/6\n", modifier);
+    for (unsigned mode : {1u, 2u}) {
+      compose(api, session, "flypy", "wwufme", "wzufme", flypy_map);
+      no_match(api, session, 'x', modifier, mode);
+      jump(api, session, 'w', modifier, mode, mode == 1 ? 0u : 2u, 0, 2);
+      jump(api, session, 'u', modifier, mode, mode == 1 ? 2u : 4u, 2, 4);
+      jump(api, session, 'm', modifier, mode, mode == 1 ? 4u : 6u, 4, 6);
+      compose(api, session, "flypy", "wwufwu", "wzufwu", "0,0,2,2,4,4,6");
+      for (size_t target : {0u, 4u, 0u})
+        jump(api, session, 'w', modifier, mode,
+             mode == 1 ? target : target + 2, target, target + 2);
+      std::printf("PASS flypy wwufme mode=%u modifier=%u initials=w/u/m raw=0/2/4\n",
+                  mode, modifier);
+    }
+    compose(api, session, "flypy", "wwufme", "wzufme", flypy_map);
+    require(!!api->process_key(session, 'b', 0), "trailing pending b rejected");
+    candidates(api, session);
+    require(input(api, session) == "wzufmeb" &&
+                property(api, session, "nova_qp_raw") == "wwufmeb" &&
+                property(api, session, "nova_qp_map") == "0,0,2,2,4,4,6,7",
+            "trailing pending b changed flypy code/raw/map unexpectedly");
+    // Double-pinyin pending b is not a candidate syllable until its final arrives.
+    tree_focus(api, session, 6, 0);
+    no_commit(api, session);
+    std::printf("PASS xiaohe layout=flypy raw=wwufme code=wzufme map=%s modifier=%u modes=0/1/2\n",
+                flypy_map.c_str(), modifier);
+  } catch (...) {
+    std::fprintf(stderr, "XIAOHE CASE modifier=%u input=%s cursor=%s tree:\n%s\n", modifier,
+                 input(api, session).c_str(), property(api, session, "nova_cursor").c_str(),
+                 property(api, session, "nova_tree").c_str());
+    api->destroy_session(session);
+    throw;
+  }
+  api->destroy_session(session);
 }
 static void run_modes(RimeApi* api, const fs::path& data, const std::string& id,
                       unsigned modifier, unsigned mode) {
@@ -551,6 +608,7 @@ int main(int argc, char** argv) {
     for (unsigned modifier : {4u, 8u, 12u}) {
       checked([&] { run_case(api, true, modifier); });
       checked([&] { run_case(api, false, modifier); });
+      checked([&] { run_xiaohe(api, data, modifier); });
       for (const char* id : {"quanpin", "zrm", "flypy", "mspy", "sogou"})
         for (unsigned mode : {1u, 2u})
           checked([&] { run_modes(api, data, id, modifier, mode); });

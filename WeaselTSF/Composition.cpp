@@ -444,6 +444,8 @@ STDMETHODIMP WeaselTSF::OnCompositionTerminated(TfEditCookie ecWrite,
 void WeaselTSF::_AbortComposition(bool clear) {
   _novaLetterJumpAborted = TRUE;
   _novaLetterJumpContext = nullptr;
+  _novaLetterJumpCandidates = {};
+  // Already consumed key-downs retain their T/R/P and key-up debt through abort.
   _RefreshLetterJumpPreservedKeys();
   m_client.ClearComposition();
   if (_IsComposing()) {

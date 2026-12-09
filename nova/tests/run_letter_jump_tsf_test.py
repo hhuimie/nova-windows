@@ -1,7 +1,7 @@
-"""Compile production TSF callback slices and exercise mixed dispatch.
+"""Compile production TSF locator callbacks and model host routing.
 
-Run from a VS Developer Prompt for the selected x64 or x86 toolchain. This
-uses fake COM and IPC boundaries; it never registers or installs the IME.
+Run in a VS Developer Prompt for x64 or x86. COM/Rime are faked at explicit
+boundaries; no IME is registered or installed.
 """
 import argparse
 import os
@@ -13,44 +13,44 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "WeaselTSF/KeyEventSink.cpp"
 POLICY = ROOT / "include/NovaLetterJumpTSF.h"
-BUILD = ROOT / "build/letter-jump-tsf"
-
+BUILD = ROOT / "build/letter-jump-host-route"
 HARNESS = r'''#include <windows.h>
-#include <cassert>
 #include <cstdio>
-#include <cstdint>
 #include <cstdlib>
 #include <string>
-struct ITfContext {};
-namespace nova { namespace tsf { enum LetterJumpModifier : unsigned { kNoModifier=0, kControl=1, kAlt=2, kShift=4, kWindows=8, kAltGr=16 }; bool ExactLetterJumpModifier(unsigned, unsigned); bool CanDispatchPreservedLetterJump(bool,bool,unsigned,unsigned); } }
+#include <initializer_list>
+// @POLICY@
+static unsigned configuredModifier=1, configuredScope=0, configuredMode=1;
+namespace nova { static unsigned letter_jump_scope(){return configuredScope;} static unsigned letter_jump_mode(){return configuredMode;} }
+static unsigned LetterJumpConfiguredModifier(){return configuredModifier==1?1:configuredModifier==2?2:3;}
 namespace weasel {
-struct KeyEvent { unsigned keycode, mask; KeyEvent(unsigned k,unsigned m):keycode(k),mask(m){} };
-struct Client { unsigned calls=0, key=0, mask=0; bool ProcessKeyEvent(KeyEvent e){++calls;key=e.keycode;mask=e.mask;return true;} };
+struct KeyEvent { unsigned key, mask; KeyEvent(unsigned k,unsigned m):key(k),mask(m){} };
+struct Client { unsigned calls=0,key=0,mask=0; bool ProcessKeyEvent(KeyEvent e){++calls;key=e.key;mask=e.mask;return true;} };
 }
-static unsigned configuredModifier = nova::tsf::kControl;
-static unsigned LetterJumpConfiguredModifier(){return configuredModifier;}
+struct ITfContext {};
 // @GUID@
 class WeaselTSF {
  public:
   BOOL _fTestKeyDownPending=FALSE,_fTestKeyUpPending=FALSE,_async_edit=FALSE;
   bool _novaLetterJumpOwned[3][26]{};
-  bool _novaLetterJumpAltConsumed=false;
-  WPARAM _novaLetterJumpAltKey=0;
-  bool _novaLetterJumpAltExtended=false;
-  DWORD _novaLetterJumpAppliedModifier=static_cast<DWORD>(-1);
+  nova::tsf::LetterJumpCandidateSets _novaLetterJumpCandidates;
+  nova::tsf::LetterJumpDispatch _novaLetterJumpDispatch;
+  bool _novaLetterJumpAltBypass=false;
+  WPARAM _novaLetterJumpAltKey=0; bool _novaLetterJumpAltExtended=false;
+  DWORD _novaLetterJumpAppliedModifier=static_cast<DWORD>(-1),_novaLetterJumpAppliedScope=static_cast<DWORD>(-1);
+  std::array<bool,26> _novaLetterJumpAppliedLetters{};
   BOOL _novaLetterJumpRegistrationRetry=TRUE;
-  unsigned refreshes=0;
-  unsigned physicalModifiers=nova::tsf::kControl;
-  bool authorized=true;
-  unsigned calls=0,updates=0;
-  std::string keys;
+  unsigned physicalModifiers=1,calls=0,appKeys=0,refreshes=0;
+  bool authorizedState=true, disabled=false, updateRevokes=false;
   weasel::Client m_client;
-  bool _LetterJumpAuthorized(ITfContext*){return authorized;}
+  bool _LetterJumpAuthorized(ITfContext*){return authorizedState&&!disabled;}
   unsigned _LetterJumpPhysicalModifiers(){return physicalModifiers;}
-  bool _EnsureServerConnected(){return true;}
-  void _RefreshLetterJumpPreservedKeys(){++refreshes;_novaLetterJumpAppliedModifier=configuredModifier;_novaLetterJumpRegistrationRetry=FALSE;}
-  void _UpdateComposition(ITfContext*, bool){++updates;}
-  void _ProcessKeyEvent(WPARAM key,LPARAM,BOOL* eaten){++calls;keys+=static_cast<char>(key);*eaten=m_client.ProcessKeyEvent(weasel::KeyEvent(static_cast<unsigned>(key-'A'+'a'),configuredModifier==nova::tsf::kControl?4:(configuredModifier==nova::tsf::kAlt?8:12)));}
+  // PreserveKey lifecycle is exercised with real production methods in the boundary runner.
+  void _RefreshLetterJumpPreservedKeys(){++refreshes;}
+  void _UpdateComposition(ITfContext*,bool){if(updateRevokes){_novaLetterJumpCandidates={};authorizedState=false;}}
+  void _ProcessKeyEvent(WPARAM key,LPARAM,BOOL* eaten){++calls;*eaten=m_client.ProcessKeyEvent(weasel::KeyEvent(static_cast<unsigned>(key-'A'+'a'),configuredModifier==1?4:configuredModifier==2?8:12));}
+  const std::array<bool,26>& _LetterJumpLetters() const;
+  void _DispatchLetterJump(ITfContext*,WPARAM,LPARAM);
   bool _RouteLetterJumpKey(ITfContext*,WPARAM,LPARAM,BOOL*,bool);
   STDMETHODIMP OnTestKeyDown(ITfContext*,WPARAM,LPARAM,BOOL*);
   STDMETHODIMP OnKeyDown(ITfContext*,WPARAM,LPARAM,BOOL*);
@@ -59,95 +59,208 @@ class WeaselTSF {
   STDMETHODIMP OnPreservedKey(ITfContext*,REFGUID,BOOL*);
 };
 // @METHODS@
-static void check(bool ok,const char* message){if(!ok){std::fprintf(stderr,"FAIL: %s\n",message);std::exit(2);}}
-static void mixed(unsigned order){
-  ITfContext ctx; WeaselTSF ime; BOOL eaten=FALSE;
-  ime._novaLetterJumpOwned[0][0]=true;
-  GUID guid=LetterJumpGuid(0,0);
-  if(order==0){ime.OnTestKeyDown(&ctx,'A',1,&eaten);check(!eaten&&ime.calls==0,"Test defers without dispatch");ime.OnPreservedKey(&ctx,guid,&eaten);check(eaten&&ime.m_client.calls==1,"Preserved owns dispatch");ime.OnKeyDown(&ctx,'A',1,&eaten);check(!eaten&&ime.m_client.calls==1,"Real does not replay");}
-  if(order==1){ime.OnPreservedKey(&ctx,guid,&eaten);check(eaten&&ime.m_client.calls==1,"Preserved first dispatch");ime.OnTestKeyDown(&ctx,'A',1,&eaten);ime.OnKeyDown(&ctx,'A',1,&eaten);check(ime.m_client.calls==1,"later Test/Real do not replay");}
-  if(order==2){ime.OnTestKeyDown(&ctx,'A',1,&eaten);ime.OnKeyDown(&ctx,'A',1,&eaten);check(ime.m_client.calls==0,"Test/Real defer");ime.OnPreservedKey(&ctx,guid,&eaten);check(eaten&&ime.m_client.calls==1,"late Preserved dispatches once");}
-  check(ime.m_client.key=='a'&&ime.m_client.mask==4,"letter and Ctrl mask preserved");
+static void check(bool v,const char* why){if(!v){std::fprintf(stderr,"FAIL: %s\n",why);std::exit(2);}}
+static nova::tsf::LetterJumpCandidateSets xiaoheCandidates(bool pending=false){
+  return nova::tsf::LetterJumpCandidateLetters(L"s\t0\t6\twzufme\tcandidate",pending?L"wzufmeb":L"wzufme",pending?L"wwufmeb":L"wwufme",pending?L"0,0,2,2,4,4,6,7":L"0,0,2,2,4,4,6");
 }
-static void mixedAlt(unsigned modifier,unsigned group,unsigned key){
-  ITfContext ctx;WeaselTSF ime;BOOL eaten=FALSE;const unsigned previous=configuredModifier;configuredModifier=modifier;ime.physicalModifiers=modifier;ime._novaLetterJumpOwned[group][key-'A']=true;
-  ime.OnTestKeyDown(&ctx,key,1,&eaten);check(!eaten&&ime.m_client.calls==0,"Alt combo Test defers");
-  GUID guid=LetterJumpGuid(group,key-'A');ime.OnPreservedKey(&ctx,guid,&eaten);check(eaten&&ime.m_client.calls==1,"Alt combo Preserved dispatches once");
-  ime.OnKeyDown(&ctx,key,1,&eaten);check(!eaten&&ime.m_client.calls==1,"Alt combo Real does not replay");
-  check(ime.m_client.mask==modifier*4,"Alt combo forwards selected mask");configuredModifier=previous;
+static LPARAM down(unsigned scan,unsigned repeat=1,bool previous=false){return static_cast<LPARAM>((scan<<16)|(repeat&0xffff)|(previous?0x40000000u:0));}
+// TestKeyDown eaten=false means the host forwards the chord to the app and does not call Real.
+static void hostDown(WeaselTSF& ime,ITfContext& ctx,unsigned key,LPARAM info,bool callPreserved){
+  BOOL eaten=FALSE; ime.OnTestKeyDown(&ctx,key,info,&eaten);
+  if(!eaten){++ime.appKeys;return;}
+  if(callPreserved){ime._novaLetterJumpOwned[configuredModifier-1][key-'A']=true;GUID guid=LetterJumpGuid(configuredModifier-1,key-'A');ime.OnPreservedKey(&ctx,guid,&eaten);check(eaten,"registered locator Preserved callback not eaten");}
+  ime.OnKeyDown(&ctx,key,info,&eaten);check(eaten,"locator Real callback not eaten after accepted Test");
 }
 int main(){
-  mixed(0);mixed(1);mixed(2);
-  mixedAlt(nova::tsf::kAlt,1,'B');
-  mixedAlt(nova::tsf::kControl|nova::tsf::kAlt,2,'C');
-  ITfContext ctx; BOOL eaten=FALSE; GUID a=LetterJumpGuid(0,0);
-  WeaselTSF repeat;repeat._novaLetterJumpOwned[0][0]=true;
-  repeat.OnPreservedKey(&ctx,a,&eaten);repeat.OnPreservedKey(&ctx,a,&eaten);
-  check(repeat.m_client.calls==2,"distinct physical repeats are not folded");
-  WeaselTSF wrong;wrong._novaLetterJumpOwned[0][0]=true;wrong.physicalModifiers=nova::tsf::kControl|nova::tsf::kShift;
-  wrong.OnPreservedKey(&ctx,a,&eaten);check(wrong.m_client.calls==0&&!eaten,"extra Shift is rejected");
-  WeaselTSF inactive;inactive._novaLetterJumpOwned[0][0]=true;inactive.authorized=false;
-  inactive.OnPreservedKey(&ctx,a,&eaten);check(inactive.m_client.calls==0&&!eaten,"stale ownership is not authorization");
-  WeaselTSF failed;failed.OnPreservedKey(&ctx,a,&eaten);check(failed.m_client.calls==0&&!eaten,"registration failure does not invent ownership");
-  failed.OnTestKeyDown(&ctx,'A',1,&eaten);check(!eaten&&failed.calls==0,"unregistered shortcut passes to app");
-  WeaselTSF alt;configuredModifier=nova::tsf::kAlt;alt.physicalModifiers=nova::tsf::kAlt;
-  check(alt._RouteLetterJumpKey(&ctx,VK_MENU,0,&eaten,false)&&eaten,"Alt down is consumed");
-  alt.authorized=false;alt.physicalModifiers=0;
-  check(alt._RouteLetterJumpKey(&ctx,VK_MENU,static_cast<LPARAM>(0x80000000u),&eaten,true)&&eaten,"Alt up stays consumed after focus/state change");
-  check(!alt._novaLetterJumpAltConsumed,"Real key-up clears Alt ownership");
-  configuredModifier=nova::tsf::kControl;
-  std::puts("PASS: mixed Test/Real/Preserved orders; ordinary failure; exact modifiers; repeated keys; paired Alt menu handling");
+  ITfContext ctx;
+  configuredModifier=1;configuredScope=0;configuredMode=1;
+  const auto factorySets=xiaoheCandidates();
+  std::array<bool,26> expectedAny{},expectedInitials{};
+  for(char c: {'w','u','f','m','e'})expectedAny[c-'a']=true;
+  for(char c: {'w','u','m'})expectedInitials[c-'a']=true;
+  check(factorySets.any==expectedAny&&factorySets.initials==expectedInitials,
+        "production factory maps wwufme to any=wufme and initials=wum");
+  const auto pendingSets=xiaoheCandidates(true);
+  check(!pendingSets.any['b'-'a']&&!pendingSets.initials['b'-'a'],
+        "pending b outside tree is in neither candidate set");
+  // The same production candidate factory feeds each callback order and mode.
+  for(unsigned mod=1;mod<=3;++mod)for(unsigned mode: {0u,1u,2u})for(unsigned key: {'F','E'})for(unsigned order: {0u,1u,2u}){
+    configuredModifier=mod;configuredScope=0;configuredMode=mode;
+    WeaselTSF candidate;candidate.physicalModifiers=mod;candidate._novaLetterJumpCandidates=xiaoheCandidates();
+    const unsigned letter=key-'A';BOOL candidateEaten=FALSE;
+    if(order==2){candidate._novaLetterJumpOwned[mod-1][letter]=true;candidate.OnPreservedKey(&ctx,LetterJumpGuid(mod-1,letter),&candidateEaten);check(!!candidateEaten==(mode==0),"Preserved f/e authorization follows mode-selected candidates");}
+    hostDown(candidate,ctx,key,down(key=='F'?0x21:0x12),order==1);
+    check(mode==0?candidate.m_client.calls==1&&candidate.appKeys==0:candidate.m_client.calls==0&&candidate.appKeys==1,"mode0 scope0 f/e eaten exactly once with zero app; mode1/2 f/e pass with zero engine");
+  }
+  // Exact physical modifiers apply independently to all three configured chords.
+  for(unsigned mod=1;mod<=3;++mod)for(unsigned mode: {0u,1u,2u}){
+    configuredModifier=mod;configuredScope=0;configuredMode=mode;
+    for(unsigned physical: {1u,2u,3u,mod|4u,mod|8u,mod|16u}){
+      if(physical==mod)continue;
+      WeaselTSF mismatch;mismatch.physicalModifiers=physical;mismatch._novaLetterJumpCandidates=xiaoheCandidates();
+      hostDown(mismatch,ctx,'W',down(0x11),false);check(mismatch.appKeys==1&&mismatch.m_client.calls==0,"extra or missing Ctrl/Alt/Shift/Win/AltGr never expands a configured chord");
+    }
+    for(unsigned reason: {0u,1u}){
+      WeaselTSF gated;gated.physicalModifiers=mod;gated._novaLetterJumpCandidates=xiaoheCandidates();gated.authorizedState=reason!=0;gated.disabled=reason==1;
+      hostDown(gated,ctx,'W',down(0x11),false);check(gated.appKeys==1&&gated.m_client.calls==0,"all modifiers leave unauthorized or disabled candidate chords to app");
+    }
+    WeaselTSF miss;miss.physicalModifiers=mod;miss._novaLetterJumpCandidates=xiaoheCandidates();hostDown(miss,ctx,'Z',down(0x2c),false);check(miss.appKeys==1&&miss.m_client.calls==0,"all modifiers forward scope0 miss without engine");
+    WeaselTSF pending;pending.physicalModifiers=mod;pending._novaLetterJumpCandidates=xiaoheCandidates(true);hostDown(pending,ctx,'B',down(0x30),false);check(pending.appKeys==1&&pending.m_client.calls==0,"all modifiers forward noncandidate pending b");
+    configuredScope=1;WeaselTSF noop;noop.physicalModifiers=mod;noop._novaLetterJumpCandidates=xiaoheCandidates();hostDown(noop,ctx,'Z',down(0x2c),true);check(noop.appKeys==0&&noop.m_client.calls==0,"all modifiers scope1 miss consumes with zero engine");
+  }
+  configuredModifier=1;configuredScope=0;configuredMode=1;
+  // No new response or candidate data: changing the setting selects the cached set immediately.
+  WeaselTSF modeSwitch;modeSwitch.physicalModifiers=1;modeSwitch._novaLetterJumpCandidates=xiaoheCandidates();
+  hostDown(modeSwitch,ctx,'F',down(0x21),false);check(modeSwitch.appKeys==1&&modeSwitch.m_client.calls==0,"mode1 f initially forwards");
+  configuredMode=0;BOOL modeEaten=FALSE;modeSwitch.OnTestKeyDown(&ctx,'F',down(0x21),&modeEaten);check(modeEaten&&modeSwitch.m_client.calls==1,"switch mode1 to mode0 without edit takes f immediately");
+  configuredMode=2;modeSwitch.OnKeyDown(&ctx,'F',down(0x21),&modeEaten);check(modeEaten&&modeSwitch.m_client.calls==1,"mode change after Test preserves Real debt without dispatch");
+  modeSwitch.OnPreservedKey(&ctx,LetterJumpGuid(0,'F'-'A'),&modeEaten);check(modeEaten&&modeSwitch.m_client.calls==1,"mode change after Test preserves Preserved debt without dispatch");
+  modeSwitch.OnKeyUp(&ctx,'F',static_cast<LPARAM>(0xc0210001u),&modeEaten);check(modeEaten&&!modeSwitch._novaLetterJumpDispatch.held('F'-'A'),"mode-change debt ends at matching release");
+  hostDown(modeSwitch,ctx,'F',down(0x21),false);check(modeSwitch.appKeys==2&&modeSwitch.m_client.calls==1,"mode2 f forwards after owned release");
+  configuredMode=0;hostDown(modeSwitch,ctx,'E',down(0x12),true);check(modeSwitch.appKeys==2&&modeSwitch.m_client.calls==2,"mode0 e takes effect without another edit");
+  for(unsigned mode: {0u,1u,2u}){
+    configuredMode=mode;configuredScope=0;WeaselTSF pending;pending.physicalModifiers=1;pending._novaLetterJumpCandidates=xiaoheCandidates(true);
+    hostDown(pending,ctx,'B',down(0x30),false);check(pending.appKeys==1&&pending.m_client.calls==0,"pending b outside candidate tree passes in every mode");
+    configuredScope=1;WeaselTSF missing;missing.physicalModifiers=1;missing._novaLetterJumpCandidates=xiaoheCandidates(true);hostDown(missing,ctx,'B',down(0x30),true);check(missing.appKeys==0&&missing.m_client.calls==0,"scope1 missing pending b is no-op with zero engine");
+  }
+  configuredModifier=1;configuredScope=0;configuredMode=1;
+  // Current Xiaohe raw wwufme -> internal wzufme exposes only w/u/m.
+  WeaselTSF xiaohe;xiaohe.physicalModifiers=1;xiaohe._novaLetterJumpCandidates.initials[22]=xiaohe._novaLetterJumpCandidates.initials[20]=xiaohe._novaLetterJumpCandidates.initials[12]=true;
+  hostDown(xiaohe,ctx,'W',down(0x11),true);check(xiaohe.appKeys==0&&xiaohe.m_client.calls==1,"matching w initial dispatched once and blocked from app");
+  WeaselTSF forwarded;forwarded.physicalModifiers=1;forwarded._novaLetterJumpCandidates.initials[22]=true;
+  hostDown(forwarded,ctx,'Z',down(0x2c),true);check(forwarded.appKeys==1&&forwarded.m_client.calls==0,"noninitial Ctrl+Z is forwarded intact to editor");
+  WeaselTSF noUndo;noUndo.physicalModifiers=1;noUndo._novaLetterJumpCandidates.initials[25]=true;
+  hostDown(noUndo,ctx,'Z',down(0x2c),true);check(noUndo.appKeys==0&&noUndo.m_client.calls==1,"candidate-initial Ctrl+Z cannot activate editor undo");
+  configuredScope=1;configuredModifier=2;WeaselTSF all;all.physicalModifiers=2;
+  hostDown(all,ctx,'Z',down(0x2c),true);check(all.appKeys==0&&all.m_client.calls==0,"all-A-Z unmatched key is consumed as a no-op");
+  configuredScope=0;configuredModifier=2;WeaselTSF alt;alt.physicalModifiers=2;alt._novaLetterJumpCandidates.initials[22]=true;
+  BOOL eaten=FALSE;check(alt._RouteLetterJumpKey(&ctx,VK_MENU,0,&eaten,false)&&!eaten,"Alt down bypasses Rime provisionally");
+  hostDown(alt,ctx,'W',down(0x11),true);check(alt.appKeys==0&&alt.m_client.calls==1&&alt.m_client.mask==8,"Alt-only lowercase w locates without editor shortcut");
+  check(alt._RouteLetterJumpKey(&ctx,VK_MENU,static_cast<LPARAM>(0x80000000u),&eaten,false)&&!eaten,"Alt up bypasses Rime in Test");
+  alt.authorizedState=false;alt.physicalModifiers=0;check(alt._RouteLetterJumpKey(&ctx,VK_MENU,static_cast<LPARAM>(0x80000000u),&eaten,true)&&!eaten&&alt.m_client.calls==1,"Alt Real key-up stays bypassed after authorization changes");
+  // Test -> Real without Preserved is the authoritative route.
+  configuredModifier=1;configuredScope=0;WeaselTSF direct;direct.physicalModifiers=1;direct._novaLetterJumpCandidates.initials[22]=true;
+  hostDown(direct,ctx,'W',down(0x11),false);check(direct.m_client.calls==1&&direct.appKeys==0,"Test/Real locator path works without Preserved");
+  // If TSF also sends Preserved after Test, one physical down still dispatches once.
+  WeaselTSF mixed;mixed.physicalModifiers=1;mixed._novaLetterJumpCandidates.initials[22]=true;
+  hostDown(mixed,ctx,'W',down(0x11),true);check(mixed.m_client.calls==1&&mixed.appKeys==0,"Test/Preserved/Real mixed path dispatches once");
+  // Preserved-first callback path pairs with subsequent Test/Real.
+  WeaselTSF pfirst;pfirst.physicalModifiers=1;pfirst._novaLetterJumpCandidates.initials[22]=true;pfirst._novaLetterJumpOwned[0][22]=true;BOOL pEaten=FALSE;
+  pfirst.OnPreservedKey(&ctx,LetterJumpGuid(0,22),&pEaten);check(pEaten&&pfirst.m_client.calls==1,"Preserved-only initial dispatch");
+  pfirst.OnTestKeyDown(&ctx,'W',down(0x11),&pEaten);check(pEaten,"Preserved-first Test remains consumed");pfirst.OnKeyDown(&ctx,'W',down(0x11),&pEaten);check(pEaten&&pfirst.m_client.calls==1&&pfirst.appKeys==0,"Preserved/Test/Real single dispatch no host leak");
+  WeaselTSF repeat;repeat.physicalModifiers=1;repeat._novaLetterJumpCandidates.initials[22]=true;
+  hostDown(repeat,ctx,'W',down(0x11),false);hostDown(repeat,ctx,'W',down(0x11,2,true),false);check(repeat.m_client.calls==2&&repeat.appKeys==0,"held physical repeat dispatches again, never leaks");
+  // Ctrl, Alt, and Ctrl+Alt are each exact one-hot physical combinations.
+  for(unsigned mod=1;mod<=3;++mod){configuredModifier=mod;configuredScope=0;WeaselTSF chord;chord.physicalModifiers=mod;chord._novaLetterJumpCandidates.initials[22]=true;hostDown(chord,ctx,'W',down(0x11),false);check(chord.appKeys==0&&chord.m_client.calls==1,"each configured modifier dispatches and blocks the app");}
+  // Scope zero forwards only a miss; scope one consumes a miss as a no-op.
+  configuredModifier=1;configuredScope=0;WeaselTSF dynamicMiss;dynamicMiss.physicalModifiers=1;dynamicMiss._novaLetterJumpCandidates.initials[22]=true;hostDown(dynamicMiss,ctx,'Z',down(0x2c),false);check(dynamicMiss.appKeys==1&&dynamicMiss.m_client.calls==0,"dynamic miss reaches app, never Rime");
+  configuredScope=1;WeaselTSF allMiss;allMiss.physicalModifiers=1;hostDown(allMiss,ctx,'Z',down(0x2c),false);check(allMiss.appKeys==0&&allMiss.m_client.calls==0,"scope one miss is eaten without Rime");
+  // A hit remains owned through status/scope changes until the real key-up.
+  configuredScope=0;WeaselTSF changed;changed.physicalModifiers=1;changed._novaLetterJumpCandidates.initials[22]=true;BOOL changedEaten=FALSE;
+  changed.OnTestKeyDown(&ctx,'W',down(0x11),&changedEaten);check(changedEaten&&changed.m_client.calls==1,"Test hit is dispatched once");
+  changed._novaLetterJumpCandidates.initials[22]=false;changed.authorizedState=false;
+  changed.OnKeyDown(&ctx,'W',down(0x11),&changedEaten);check(changedEaten&&changed.m_client.calls==1&&changed.appKeys==0,"Real callback pays consumed down debt after authorization changes");
+  changed.authorizedState=true;changed.OnKeyUp(&ctx,'W',static_cast<LPARAM>(static_cast<unsigned long>(down(0x12))|0x80000000ul),&changedEaten);check(changedEaten&&changed._novaLetterJumpDispatch.held(22),"wrong-scan key-up cannot release consumed down debt");
+  changed.OnKeyUp(&ctx,'W',static_cast<LPARAM>(static_cast<unsigned long>(down(0x11)|0x01000000u)|0x80000000ul),&changedEaten);check(changedEaten&&changed._novaLetterJumpDispatch.held(22),"wrong-extended key-up cannot release consumed down debt");
+  changed.OnKeyUp(&ctx,'W',static_cast<LPARAM>(static_cast<unsigned long>(down(0x11))|0x80000000ul),&changedEaten);check(changedEaten&&!changed._novaLetterJumpDispatch.held(22),"matching Real key-up releases debt");
+  changed._novaLetterJumpCandidates.initials[22]=true;hostDown(changed,ctx,'W',down(0x11),false);check(changed.m_client.calls==2,"same key dispatches again after real key-up");
+  // A held key's repeat has bit 30 with an unchanged repeatCount of one.
+  WeaselTSF held;held.physicalModifiers=1;held._novaLetterJumpCandidates.initials[22]=true;hostDown(held,ctx,'W',down(0x11),false);hostDown(held,ctx,'W',down(0x11,1,true),false);hostDown(held,ctx,'W',down(0x11,1,true),false);check(held.m_client.calls==3&&held.appKeys==0,"identical bit30 repeat lParams with count one dispatch each time");
+  // Extra Shift, Win, or AltGr bits preserve the host chord without Rime.
+  for(unsigned extra: {4u,8u,16u}){WeaselTSF guarded;guarded.physicalModifiers=1|extra;guarded._novaLetterJumpCandidates.initials[22]=true;hostDown(guarded,ctx,'W',down(0x11),false);check(guarded.appKeys==1&&guarded.m_client.calls==0,"extra modifier is left to official host path");}
+  // The optional Preserved registration is only a route hint; failures do not change Test/Real ownership.
+  WeaselTSF unregistered;unregistered.physicalModifiers=1;unregistered._novaLetterJumpCandidates.initials[22]=true;hostDown(unregistered,ctx,'W',down(0x11),false);check(unregistered.appKeys==0&&unregistered.m_client.calls==1,"missing Preserved registration does not disable Test/Real");
+  GUID unknown=LetterJumpGuid(0,0);unknown.Data4[7]=99;BOOL unknownEaten=TRUE;unregistered.OnPreservedKey(&ctx,unknown,&unknownEaten);check(!unknownEaten,"unknown GUID is never consumed");
+  // Alt bypass stays paired and out of Rime even after authorization changes.
+  configuredModifier=2;configuredScope=0;WeaselTSF altPair;altPair.physicalModifiers=2;BOOL altEaten=TRUE;
+  check(altPair._RouteLetterJumpKey(&ctx,VK_MENU,0,&altEaten,false)&&!altEaten,"Alt down bypasses Rime");altPair.authorizedState=false;
+  check(altPair._RouteLetterJumpKey(&ctx,VK_MENU,static_cast<LPARAM>(0x80000000u),&altEaten,true)&&!altEaten&&altPair.m_client.calls==0,"Alt up remains bypassed after authorization loss");
+  // FALSE Test-up need not be followed by Real-up; a fresh Alt press is a new host event.
+  for(unsigned change: {0u,1u,2u}){
+    configuredModifier=2;configuredScope=0;configuredMode=1;WeaselTSF staleAlt;staleAlt.physicalModifiers=2;BOOL staleEaten=TRUE;
+    staleAlt.OnTestKeyDown(&ctx,VK_MENU,down(0x38),&staleEaten);check(!staleEaten&&staleAlt._novaLetterJumpAltBypass&&staleAlt.m_client.calls==0,"authorized Alt Test-down bypasses engine");
+    staleAlt.OnTestKeyUp(&ctx,VK_MENU,static_cast<LPARAM>(0xc0380001u),&staleEaten);check(!staleEaten&&staleAlt._novaLetterJumpAltBypass&&staleAlt.m_client.calls==0,"Alt Test-up may finish without Real-up");
+    configuredModifier=change==0?1u:2u;staleAlt.authorizedState=change!=1;staleAlt.disabled=change==2;staleAlt.physicalModifiers=0;
+    staleAlt.OnTestKeyDown(&ctx,VK_MENU,down(0x38),&staleEaten);check(staleEaten&&!staleAlt._novaLetterJumpAltBypass&&staleAlt._novaLetterJumpAltKey==0&&!staleAlt._novaLetterJumpAltExtended&&staleAlt.m_client.calls==1,"fresh bare Alt down clears stale bypass and reaches ordinary handler");
+    staleAlt.OnKeyDown(&ctx,VK_MENU,down(0x38),&staleEaten);check(staleEaten&&staleAlt.m_client.calls==1,"fresh bare Alt Real-down uses ordinary pending guard");
+    staleAlt.OnTestKeyUp(&ctx,VK_MENU,static_cast<LPARAM>(0xc0380001u),&staleEaten);check(staleEaten&&staleAlt.m_client.calls==2,"fresh bare Alt up reaches ordinary handler after stale Test-up");
+    staleAlt.OnKeyUp(&ctx,VK_MENU,static_cast<LPARAM>(0xc0380001u),&staleEaten);check(staleEaten&&staleAlt.m_client.calls==2,"fresh bare Alt Real-up uses ordinary pending guard");
+  }
+  configuredModifier=2;WeaselTSF repeatedAlt;repeatedAlt.physicalModifiers=2;BOOL repeatAltEaten=TRUE;
+  repeatedAlt.OnTestKeyDown(&ctx,VK_MENU,down(0x38),&repeatAltEaten);check(!repeatAltEaten&&repeatedAlt._novaLetterJumpAltBypass,"Alt Test-down arms bypass");
+  repeatedAlt.OnKeyDown(&ctx,VK_MENU,down(0x38),&repeatAltEaten);check(!repeatAltEaten&&repeatedAlt._novaLetterJumpAltBypass&&repeatedAlt.m_client.calls==0,"authorized Alt Test/Real down is idempotent");
+  repeatedAlt.authorizedState=false;repeatedAlt.physicalModifiers=0;
+  check(!repeatedAlt._RouteLetterJumpKey(&ctx,VK_MENU,down(0x38,1,true),&repeatAltEaten,false)&&repeatedAlt._novaLetterJumpAltBypass,"Alt repeat bit30 does not discard existing bypass after authorization loss");
+  repeatedAlt.OnTestKeyUp(&ctx,VK_MENU,static_cast<LPARAM>(0xc0380001u),&repeatAltEaten);check(!repeatAltEaten&&repeatedAlt._novaLetterJumpAltBypass&&repeatedAlt.m_client.calls==0,"same Alt Test-up keeps optional Real-up bypass");
+  repeatedAlt.OnKeyUp(&ctx,VK_MENU,static_cast<LPARAM>(0xc0380001u),&repeatAltEaten);check(!repeatAltEaten&&!repeatedAlt._novaLetterJumpAltBypass&&repeatedAlt.m_client.calls==0,"same Alt Real-up bypasses engine and finishes pairing");
+  configuredModifier=1;configuredScope=0;WeaselTSF denied;denied.physicalModifiers=1;denied._novaLetterJumpCandidates.initials[22]=true;denied.authorizedState=false;hostDown(denied,ctx,'W',down(0x11),false);check(denied.appKeys==1&&denied.m_client.calls==0,"unauthorized chord is not claimed or dispatched");
+  configuredModifier=1;configuredScope=0;
+  WeaselTSF realOnly;realOnly.physicalModifiers=1;realOnly._novaLetterJumpCandidates.initials[22]=true;BOOL realEaten=FALSE;realOnly.OnKeyDown(&ctx,'W',down(0x11),&realEaten);check(realEaten&&realOnly.m_client.calls==1,"Real-only dispatches once");
+  WeaselTSF trp;trp.physicalModifiers=1;trp._novaLetterJumpCandidates.initials[22]=true;hostDown(trp,ctx,'W',down(0x11),false);trp.OnPreservedKey(&ctx,LetterJumpGuid(0,22),&realEaten);check(realEaten&&trp.m_client.calls==1,"T/R/P single dispatch");
+  WeaselTSF duplicateTest;duplicateTest.physicalModifiers=1;duplicateTest._novaLetterJumpCandidates.initials[22]=true;duplicateTest.OnTestKeyDown(&ctx,'W',down(0x11),&realEaten);duplicateTest.OnTestKeyDown(&ctx,'W',down(0x11),&realEaten);duplicateTest.OnKeyDown(&ctx,'W',down(0x11),&realEaten);check(realEaten&&duplicateTest.m_client.calls==1,"same physical Test probe does not double dispatch");
+  WeaselTSF sync;sync.physicalModifiers=1;sync._novaLetterJumpCandidates.initials[22]=true;sync.updateRevokes=true;hostDown(sync,ctx,'W',down(0x11),false);check(!sync.authorizedState&&!sync._novaLetterJumpCandidates.initials[22]&&sync.m_client.calls==1&&sync.appKeys==0,"Test synchronous response revokes letters/status but Real stays eaten");
+  // No sleeps or tick changes: true consecutive ordinary n keys still use the official pending guard.
+  WeaselTSF official;official.physicalModifiers=0;hostDown(official,ctx,'N',down(0x31),false);hostDown(official,ctx,'I',down(0x17),false);check(official.m_client.calls==2&&official.m_client.key=='i',"official plain ni remains ordered and unduplicated");
+  WeaselTSF ordinary;ordinary.physicalModifiers=0;hostDown(ordinary,ctx,'N',down(0x31),false);hostDown(ordinary,ctx,'N',down(0x31),false);check(ordinary.m_client.calls==2,"same-tick ordinary nn are distinct completed Test/Real pairs");
+  WeaselTSF ordinaryProbe;ordinaryProbe.physicalModifiers=0;ordinaryProbe.OnTestKeyDown(&ctx,'N',down(0x31),&realEaten);ordinaryProbe.OnTestKeyDown(&ctx,'N',down(0x31),&realEaten);ordinaryProbe.OnKeyDown(&ctx,'N',down(0x31),&realEaten);check(ordinaryProbe.m_client.calls==1,"ordinary duplicate Test retains official pending protection");
+  WeaselTSF released;released.physicalModifiers=1;released._novaLetterJumpCandidates.initials[22]=true;hostDown(released,ctx,'W',down(0x11),false);released.OnTestKeyUp(&ctx,'W',static_cast<LPARAM>(0xc0110001u),&realEaten);check(realEaten&&released._novaLetterJumpDispatch.held(22),"Test key-up retains debt for Real");released.OnKeyUp(&ctx,'W',static_cast<LPARAM>(0xc0110001u),&realEaten);check(realEaten&&!released._novaLetterJumpDispatch.held(22),"Real key-up clears matching debt");hostDown(released,ctx,'W',down(0x11),false);check(released.m_client.calls==2,"same-tick fresh press after key-up dispatches again");
+  configuredModifier=2;WeaselTSF altRelease;altRelease.physicalModifiers=2;altRelease._novaLetterJumpCandidates.initials[22]=true;hostDown(altRelease,ctx,'W',static_cast<LPARAM>(0x20110001u),false);altRelease.physicalModifiers=0;altRelease.OnKeyUp(&ctx,'W',static_cast<LPARAM>(0xc0110001u),&realEaten);check(realEaten&&!altRelease._novaLetterJumpDispatch.held(22),"Alt release clears debt despite changed bit29 context");hostDown(altRelease,ctx,'W',down(0x11),false);check(altRelease.m_client.calls==2,"ordinary W after Alt release is not swallowed by stale token");
+  std::puts("PASS: candidate sets, exact modifier routing, Alt latch, callback orders, held repeat");
 }
 '''
 
-def extract(source, name, prefix=r"(?:STDMETHODIMP|bool) WeaselTSF::"):
-    match = re.search(r"^" + prefix + re.escape(name) + r"\([^{};]*\)\s*\{", source, re.M)
-    if not match:
-        raise ValueError("missing production method: " + name)
-    end = match.end()
-    depth = 1
-    while end < len(source) and depth:
-        depth += (source[end] == "{") - (source[end] == "}")
-        end += 1
-    if depth:
-        raise ValueError("unbalanced production method: " + name)
+def extract(source,name,prefix=r"(?:STDMETHODIMP|bool|void) WeaselTSF::"):
+    match=re.search(r"^"+prefix+re.escape(name)+r"\([^{};]*\)(?: const)?\s*\{",source,re.M)
+    if not match:raise ValueError("missing production method: "+name)
+    depth=1;end=match.end()
+    while end<len(source) and depth:
+        depth+=(source[end]=="{")-(source[end]=="}");end+=1
+    if depth:raise ValueError("unbalanced production method: "+name)
     return source[match.start():end]
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--self-test",action="store_true")
-    args=parser.parse_args()
-    source=SOURCE.read_text(encoding="utf-8-sig")
-    names=("_RouteLetterJumpKey","OnTestKeyDown","OnKeyDown","OnTestKeyUp","OnKeyUp","OnPreservedKey")
-    methods="\n\n".join(extract(source,n) for n in names)
-    guid=extract(source,"LetterJumpGuid",prefix=r"GUID ")
-    policy=POLICY.read_text(encoding="utf-8")
-    if "CanDispatchPreservedLetterJump" not in source or "_novaLetterJumpOwned[group][letter]" not in source:
-        raise ValueError("production preserved ownership gate missing")
-    if "_novaLetterJumpAltConsumed" not in source:
-        raise ValueError("paired Alt ownership missing")
-    print("PASS: extracted real Test/Real/Preserved callbacks and shared policy",flush=True)
-    if args.self_test:return
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--self-test",action="store_true");args=ap.parse_args()
+    source=SOURCE.read_text(encoding="utf-8-sig");policy=POLICY.read_text(encoding="utf-8")
+    names=("_RouteLetterJumpKey","_DispatchLetterJump","OnTestKeyDown","OnKeyDown","OnTestKeyUp","OnKeyUp","OnPreservedKey")
+    methods=extract(source,"_LetterJumpLetters",prefix=r"const std::array<bool, 26>& WeaselTSF::")+"\n\n"+"\n\n".join(extract(source,n) for n in names);guid=extract(source,"LetterJumpGuid",prefix=r"GUID ")
+    code=HARNESS.replace("// @POLICY@","namespace nova { static unsigned letter_jump_scope(); static unsigned letter_jump_mode(); }\n"+policy).replace("// @GUID@",guid).replace("// @METHODS@",methods)
+    mutants={
+        "mutant_leak":lambda c:c.replace("*pfEaten = authorized && allowed;","*pfEaten = authorized && allowed && (wParam == VK_F24);",1),
+        "mutant_double":lambda c:c.replace("if (fresh && stillAuthorized)","if ((fresh || _novaLetterJumpDispatch.held(letter)) && stillAuthorized)",1),
+        "mutant_authorize":lambda c:c.replace("const bool authorized = _LetterJumpAuthorized(pContext);","const bool authorized = true;",1),
+        "mutant_repeat":lambda c:c.replace("if (fresh && stillAuthorized)","if (fresh && stillAuthorized && !(lParam & 0x40000000))",1),
+    }
+    if args.self_test:
+        assert all(mutate(code)!=code for mutate in mutants.values()), "a logical mutation anchor no longer applies"
+        assert "fresh bare Alt down clears stale bypass" in code and "fresh bare Alt up reaches ordinary handler" in code
+        assert "Alt repeat bit30 does not discard existing bypass" in code
+        assert "extra or missing Ctrl/Alt/Shift/Win/AltGr" in code
+        assert "dynamic miss reaches app, never Rime" in code
+        assert "unauthorized chord is not claimed" in code
+        assert "wrong-scan key-up cannot release" in code
+        assert "Alt Real key-up stays bypassed after authorization changes" in code
+        assert "(0x11,1,true)" in code
+        assert "LetterJumpCandidateLetters" in policy and "LetterJumpDispatch" in policy
+        assert "mode0 scope0 f/e eaten exactly once with zero app" in code
+        assert "mode change after Test preserves Preserved debt without dispatch" in code
+        assert "pending b outside candidate tree passes in every mode" in code
+        assert "_novaLetterJumpRaw" not in code and "_novaLetterJumpLetters" not in code
+        assert "const std::array<bool, 26>& WeaselTSF::_LetterJumpLetters() const" in code
+        assert all(token in code for token in ("Preserved/Test/Real single dispatch", "T/R/P", "scope one miss"))
+        print("PASS: callback source extraction and scenario presence; no compile or execution")
+        return
     compiler=shutil.which("cl")
-    if not compiler:raise ValueError("cl required; use a VS Developer Command Prompt")
-    BUILD.mkdir(parents=True,exist_ok=True)
-    code=HARNESS.replace("// @GUID@",guid).replace("// @METHODS@",methods)
-    # Embed the actual tested policy header, independent of production include paths.
-    code=code.replace("namespace nova { namespace tsf { enum LetterJumpModifier : unsigned { kNoModifier=0, kControl=1, kAlt=2, kShift=4, kWindows=8, kAltGr=16 }; bool ExactLetterJumpModifier(unsigned, unsigned); bool CanDispatchPreservedLetterJump(bool,bool,unsigned,unsigned); } }",policy)
-    env=os.environ.copy();env.pop("CL",None);env.pop("_CL_",None)
-    def build_run(filename,contents,expect_success):
-        cpp=BUILD/(filename+".cpp");exe=BUILD/(filename+".exe")
-        cpp.write_text(contents,encoding="utf-8")
-        subprocess.run([compiler,"/nologo","/std:c++17","/EHsc","/W4","/WX","/UNDEBUG",str(cpp),"/Fo"+str(BUILD/(filename+".obj")),"/Fe"+str(exe),"User32.lib"],cwd=ROOT,env=env,check=True,timeout=120)
-        if expect_success:
-            result=subprocess.run([str(exe)],cwd=ROOT,env=env,check=False,timeout=30)
-        else:
-            result=subprocess.run([str(exe)],cwd=ROOT,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False,timeout=30)
-        if (result.returncode==0)!=expect_success:raise ValueError(filename+" returned unexpected status "+str(result.returncode))
-    build_run("positive",code,True)
-    broken_source=source.replace("_LetterJumpAuthorized(pContext) &&\n                  modifier == LetterJumpConfiguredModifier(),","true && modifier == LetterJumpConfiguredModifier(),",1)
-    if broken_source==source:raise ValueError("negative mutation anchor missing")
-    broken_methods="\n\n".join(extract(broken_source,n) for n in names)
-    build_run("mutation",code.replace(methods,broken_methods),False)
-    print("PASS: positive suite and authorization-removal negative mutation",flush=True)
+    if not compiler:raise ValueError("cl required; run from VS Developer Command Prompt")
+    BUILD.mkdir(parents=True,exist_ok=True);env=os.environ.copy();env.pop("CL",None);env.pop("_CL_",None)
+    def compile_run(label,variant,expect_failure):
+        cpp=BUILD/(label+".cpp");exe=BUILD/(label+".exe");obj=BUILD/(label+".obj");cpp.write_text(variant,encoding="utf-8")
+        subprocess.run([compiler,"/nologo","/std:c++17","/EHsc","/W4","/WX","/UNDEBUG",str(cpp),"/Fo"+str(obj),"/Fe"+str(exe),"User32.lib"],cwd=ROOT,env=env,check=True,timeout=120)
+        result=subprocess.run([str(exe)],cwd=ROOT,env=env,timeout=30)
+        if expect_failure and result.returncode!=2:raise RuntimeError(label+" did not fail a runtime assertion")
+        if not expect_failure and result.returncode!=0:raise subprocess.CalledProcessError(result.returncode,str(exe))
+    compile_run("host_route",code,False)
+    for label,mutate in mutants.items():
+        variant=mutate(code)
+        if variant==code:raise RuntimeError(label+" mutation did not apply")
+        compile_run(label,variant,True)
 if __name__=="__main__":main()

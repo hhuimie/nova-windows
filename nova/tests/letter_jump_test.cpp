@@ -261,6 +261,60 @@ int main() {
            r.props["nova_qp_click"]
                .empty());  // No deferred click after failed refresh.
   }
+  for (unsigned modifier : {4u, 8u, 12u}) {
+    auto r = quanpin();
+    r.input = "wzufme";
+    r.props["nova_qp_raw"] = "wwufme";
+    r.props["nova_qp_map"] = "0,0,2,2,4,4,6";
+    for (const char* clicked : {"1", "2", "1"}) {
+      EXPECT(jump(r, 'w', modifier, modifier, 0));
+      EXPECT(r.clicked == clicked);
+      r.props["nova_cursor"] = clicked;
+      r.props["nova_qp_caret"] = std::string(clicked) + ":" + clicked;
+    }
+    for (unsigned mode : {1u, 2u}) {
+      r = quanpin();
+      r.input = "wzufme";
+      r.props["nova_qp_raw"] = "wwufme";
+      r.props["nova_qp_map"] = "0,0,2,2,4,4,6";
+      EXPECT(jump(r, 'w', modifier, modifier, mode));
+      EXPECT(r.clicked == (mode == 1 ? "0" : "2"));
+      r.props["nova_cursor"] = mode == 1 ? "0" : "2";
+      r.props["nova_qp_caret"] = mode == 1 ? "0:0" : "2:2";
+      for (const char* initial : {"u", "m"}) {
+        EXPECT(jump(r, *initial, modifier, modifier, mode));
+        const char* target = initial[0] == 'u' ? (mode == 1 ? "2" : "4")
+                                               : (mode == 1 ? "4" : "6");
+        EXPECT(r.clicked == target);
+        r.props["nova_cursor"] = target;
+        r.props["nova_qp_caret"] = std::string(target) + ":" + target;
+      }
+    }
+  }
+  {
+    auto r = quanpin();
+    r.input = "wzufwu";
+    r.props["nova_qp_raw"] = "wwufwu";
+    r.props["nova_qp_map"] = "0,0,2,2,4,4,6";
+    for (const char* clicked : {"0", "4", "0"}) {
+      EXPECT(jump(r, 'w', 4, 4, 1));
+      EXPECT(r.clicked == clicked);  // A later syllable with the same initial cycles.
+      r.props["nova_cursor"] = clicked;
+      r.props["nova_qp_caret"] = std::string(clicked) + ":" + clicked;
+    }
+  }
+  {
+    auto r = quanpin();
+    r.input = "wzufmeb";
+    r.props["nova_qp_raw"] = "wwufmeb";
+    r.props["nova_qp_map"] = "0,0,2,2,4,4,6,7";
+    EXPECT(jump(r, 'b', 4, 4, 1) && r.clicked == "6");
+    r = quanpin();
+    r.input = "wzBufme";
+    r.props["nova_qp_raw"] = "wwufme";
+    r.props["nova_qp_map"] = "0,0,2,2,2,4,4,6";
+    EXPECT(jump(r, 'u', 4, 4, 1) && r.clicked == "2");  // Xiaohe auxiliary code.
+  }
   std::printf("%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }

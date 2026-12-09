@@ -188,6 +188,8 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   BOOL _InitPreservedKey();
   void _UninitPreservedKey();
   void _RefreshLetterJumpPreservedKeys();
+  const std::array<bool, 26>& _LetterJumpLetters() const;
+  void _DispatchLetterJump(ITfContext* pContext, WPARAM key, LPARAM keyInfo);
   bool _LetterJumpAuthorized(ITfContext* pContext);
   unsigned _LetterJumpPhysicalModifiers();
   bool _RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
@@ -227,9 +229,13 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   BOOL _novaLetterJumpHasFocus = FALSE;
   BOOL _novaLetterJumpAborted = TRUE;
   com_ptr<ITfContext> _novaLetterJumpContext;
+  nova::tsf::LetterJumpDispatch _novaLetterJumpDispatch;
+  nova::tsf::LetterJumpCandidateSets _novaLetterJumpCandidates;
   DWORD _novaLetterJumpAppliedModifier = static_cast<DWORD>(-1);
+  DWORD _novaLetterJumpAppliedScope = static_cast<DWORD>(-1);
+  std::array<bool, 26> _novaLetterJumpAppliedLetters = {};
   BOOL _novaLetterJumpRegistrationRetry = TRUE;
-  bool _novaLetterJumpAltConsumed = false;
+  bool _novaLetterJumpAltBypass = false;
   WPARAM _novaLetterJumpAltKey = 0;
   bool _novaLetterJumpAltExtended = false;
 

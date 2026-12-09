@@ -222,51 +222,114 @@ bool WeaselTSF::_LetterJumpAuthorized(ITfContext* pContext) {
          document->GetTop(&top) == S_OK && top == pContext;
 }
 
+const std::array<bool, 26>& WeaselTSF::_LetterJumpLetters() const {
+  return _novaLetterJumpCandidates.forMode(nova::letter_jump_mode());
+}
+
+void WeaselTSF::_DispatchLetterJump(ITfContext* pContext, WPARAM key,
+                                      LPARAM keyInfo) {
+  const unsigned letter = static_cast<unsigned>(key - 'A');
+  if (!_LetterJumpLetters()[letter])
+    return;  // All-A-Z scope consumes a missing target without sending it to Rime.
+  _fTestKeyDownPending = FALSE;
+  _fTestKeyUpPending = FALSE;
+  BOOL ignored = FALSE;
+  _ProcessKeyEvent(key, keyInfo, &ignored);
+  _UpdateComposition(pContext, true);
+}
+
 bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
                                     LPARAM lParam, BOOL* pfEaten, bool realEvent) {
+  // Settings may change during composition without another edit response.
+  _RefreshLetterJumpPreservedKeys();
   const unsigned configured = LetterJumpConfiguredModifier();
   const unsigned physical = _LetterJumpPhysicalModifiers();
-  const unsigned base = physical & (nova::tsf::kControl | nova::tsf::kAlt);
+  const bool keyUp = (static_cast<ULONG_PTR>(lParam) & 0x80000000u) != 0;
   const bool altKey = wParam == VK_MENU || wParam == VK_LMENU ||
                       wParam == VK_RMENU;
-  const bool keyUp = (lParam & 0x80000000) != 0;
-  const bool extended = (lParam & 0x01000000) != 0;
-  if (!altKey && _novaLetterJumpAltConsumed &&
-      !(physical & nova::tsf::kAlt)) {
-    _novaLetterJumpAltConsumed = false;
-    _novaLetterJumpAltKey = 0;
-  }
   if (altKey) {
-    if (_novaLetterJumpAltConsumed && wParam == _novaLetterJumpAltKey &&
-        extended == _novaLetterJumpAltExtended) {
-      *pfEaten = TRUE;
-      if (keyUp && realEvent) {
-        _novaLetterJumpAltConsumed = false;
-        _novaLetterJumpAltKey = 0;
+    // A FALSE Test-up may have no Real-up; a fresh press ends the old bypass.
+    if (!keyUp && !(static_cast<ULONG_PTR>(lParam) & 0x40000000u)) {
+      _novaLetterJumpAltBypass = false;
+      _novaLetterJumpAltKey = 0;
+      _novaLetterJumpAltExtended = false;
+    }
+    const bool sameAlt = wParam == _novaLetterJumpAltKey &&
+                         ((lParam & 0x01000000) != 0) == _novaLetterJumpAltExtended;
+    if (!keyUp && (configured & nova::tsf::kAlt) &&
+        nova::tsf::ExactLetterJumpModifier(configured, physical) &&
+        _LetterJumpAuthorized(pContext)) {
+      // Keep both Alt edges out of ascii_composer; matched letters are routed separately.
+      _novaLetterJumpAltBypass = true;
+      _novaLetterJumpAltKey = wParam;
+      _novaLetterJumpAltExtended = (lParam & 0x01000000) != 0;
+      *pfEaten = FALSE;
+      return true;
+    }
+    if (keyUp && sameAlt && _novaLetterJumpAltBypass) {
+      *pfEaten = FALSE;
+      if (realEvent) {
+        _novaLetterJumpAltBypass = false;
       }
       return true;
     }
-    if (!keyUp && (configured & nova::tsf::kAlt) &&
-        !(physical & (nova::tsf::kShift | nova::tsf::kWindows | nova::tsf::kAltGr)) &&
-        !(wParam == VK_RMENU && (physical & nova::tsf::kControl)) &&
-        !(wParam == VK_MENU && extended &&
-          (physical & nova::tsf::kControl)) && _LetterJumpAuthorized(pContext)) {
-      _novaLetterJumpAltConsumed = true;
-      _novaLetterJumpAltKey = wParam;
-      _novaLetterJumpAltExtended = extended;
+    return false;
+  }
+  if (wParam < 'A' || wParam > 'Z')
+    return false;
+  const unsigned letter = static_cast<unsigned>(wParam - 'A');
+  if (keyUp) {
+    if (_novaLetterJumpDispatch.held(letter)) {
       *pfEaten = TRUE;
+      if (realEvent)
+        _novaLetterJumpDispatch.release(letter, static_cast<std::uint32_t>(lParam));
       return true;
     }
     return false;
   }
-  if (wParam < 'A' || wParam > 'Z' || !configured || base != configured)
+  if (_novaLetterJumpDispatch.held(letter)) {
+    const auto phase = realEvent ? nova::tsf::LetterJumpDispatch::Phase::Real
+                                 : nova::tsf::LetterJumpDispatch::Phase::Test;
+    if (!nova::tsf::ExactLetterJumpModifier(
+            _novaLetterJumpDispatch.modifier(letter), physical) &&
+        !_novaLetterJumpDispatch.paired(
+            letter, phase, static_cast<std::uint32_t>(lParam))) {
+      *pfEaten = FALSE;
+      return true;
+    }
+    const bool fresh = _novaLetterJumpDispatch.claim(
+        letter, phase, static_cast<std::uint32_t>(lParam),
+        _novaLetterJumpDispatch.modifier(letter));
+    *pfEaten = TRUE;
+    const bool stillAuthorized = _LetterJumpAuthorized(pContext) &&
+        _novaLetterJumpDispatch.modifier(letter) == configured &&
+        nova::tsf::ExactLetterJumpModifier(configured, physical) &&
+        (nova::letter_jump_scope() == 1 || _LetterJumpLetters()[letter]);
+    if (fresh && stillAuthorized)
+      _DispatchLetterJump(pContext, wParam, lParam);
+    return true;  // Previously eaten down cannot leak its Real/repeat edge.
+  }
+  if (!nova::tsf::ExactLetterJumpModifier(configured, physical)) {
+    if (physical & (nova::tsf::kControl | nova::tsf::kAlt)) {
+      *pfEaten = FALSE;  // Preserve extra Shift/Win/AltGr in the official path.
+      return true;
+    }
     return false;
-  if (_novaLetterJumpRegistrationRetry ||
-      _novaLetterJumpAppliedModifier != configured)
-    _RefreshLetterJumpPreservedKeys();
-  // Preserved is the only locator down-event owner. Also keep extra modifiers
-  // out of ConvertKeyEvent, which cannot represent Win/AltGr in the Rime mask.
-  *pfEaten = FALSE;
+  }
+  // ITfKeyEventSink Test/Real is authoritative for consumption; PreserveKey is
+  // an optional early callback route and may fail for host-reserved Alt chords.
+  const bool authorized = _LetterJumpAuthorized(pContext);
+  const bool allowed = nova::letter_jump_scope() == 1 ||
+                       _LetterJumpLetters()[letter];
+  *pfEaten = authorized && allowed;
+  if (!*pfEaten)
+    return true;
+  const auto phase = realEvent ? nova::tsf::LetterJumpDispatch::Phase::Real
+                               : nova::tsf::LetterJumpDispatch::Phase::Test;
+  if (_novaLetterJumpDispatch.claim(letter, phase,
+                                    static_cast<std::uint32_t>(lParam),
+                                    configured))
+    _DispatchLetterJump(pContext, wParam, lParam);
   return true;
 }
 
@@ -275,10 +338,16 @@ void WeaselTSF::_RefreshLetterJumpPreservedKeys() {
     return;
   const unsigned wanted = _LetterJumpAuthorized(_novaLetterJumpContext)
                               ? LetterJumpConfiguredModifier() : 0;
+  const DWORD scope = nova::letter_jump_scope();
+  const auto& letters = _LetterJumpLetters();
   if (wanted == _novaLetterJumpAppliedModifier &&
+      scope == _novaLetterJumpAppliedScope &&
+      letters == _novaLetterJumpAppliedLetters &&
       !_novaLetterJumpRegistrationRetry)
     return;
   _novaLetterJumpAppliedModifier = wanted;
+  _novaLetterJumpAppliedScope = scope;
+  _novaLetterJumpAppliedLetters = letters;
   _novaLetterJumpRegistrationRetry = FALSE;
   for (unsigned group = 0; group < 3; ++group) {
     const unsigned modifier = group + 1;
@@ -287,12 +356,14 @@ void WeaselTSF::_RefreshLetterJumpPreservedKeys() {
                              LetterJumpNativeModifiers(modifier)};
       const GUID guid = LetterJumpGuid(group, letter);
       bool& owned = _novaLetterJumpOwned[group][letter];
-      if (owned && wanted != modifier) {
+      const bool wantedKey = wanted == modifier &&
+                             (scope == 1 || letters[letter]);
+      if (owned && !wantedKey) {
         if (SUCCEEDED(_novaLetterJumpMgr->UnpreserveKey(guid, &key)))
           owned = false;
         else
           _novaLetterJumpRegistrationRetry = TRUE;
-      } else if (!owned && wanted == modifier) {
+      } else if (!owned && wantedKey) {
         if (SUCCEEDED(_novaLetterJumpMgr->PreserveKey(
                 _tfClientId, guid, &key, L"Nova letter locator", 19)))
           owned = true;
@@ -400,25 +471,33 @@ STDMETHODIMP WeaselTSF::OnKeyUp(ITfContext* pContext,
 STDMETHODIMP WeaselTSF::OnPreservedKey(ITfContext* pContext,
                                        REFGUID rguid,
                                        BOOL* pfEaten) {
+  _RefreshLetterJumpPreservedKeys();
   *pfEaten = FALSE;
   for (unsigned group = 0; group < 3; ++group) {
     for (unsigned letter = 0; letter < 26; ++letter) {
       if (!IsEqualGUID(rguid, LetterJumpGuid(group, letter)))
         continue;
       const unsigned modifier = group + 1;
-      if (!nova::tsf::CanDispatchPreservedLetterJump(
-              _novaLetterJumpOwned[group][letter],
-              _LetterJumpAuthorized(pContext) &&
-                  modifier == LetterJumpConfiguredModifier(),
-              modifier, _LetterJumpPhysicalModifiers()))
+      const unsigned physical = _LetterJumpPhysicalModifiers();
+      const bool continuation = _novaLetterJumpDispatch.held(letter) &&
+          _novaLetterJumpDispatch.modifier(letter) == modifier &&
+          nova::tsf::ExactLetterJumpModifier(modifier, physical);
+      const bool authorized = nova::tsf::CanDispatchPreservedLetterJump(
+          _novaLetterJumpOwned[group][letter],
+          _LetterJumpAuthorized(pContext) &&
+              modifier == LetterJumpConfiguredModifier() &&
+              (nova::letter_jump_scope() == 1 || _LetterJumpLetters()[letter]),
+          modifier, physical);
+      if (!continuation && !authorized)
         return S_OK;
-      _fTestKeyDownPending = FALSE;
-      _fTestKeyUpPending = FALSE;
-      // Reuse physical-key translation so the active keyboard layout determines the letter.
-      const LPARAM keyInfo =
-          static_cast<LPARAM>(MapVirtualKeyW('A' + letter, MAPVK_VK_TO_VSC)) << 16;
-      _ProcessKeyEvent('A' + letter, keyInfo, pfEaten);
-      _UpdateComposition(pContext, true);
+      *pfEaten = TRUE;
+      if (_novaLetterJumpDispatch.claim(
+              letter, nova::tsf::LetterJumpDispatch::Phase::Preserved, 0,
+              modifier) && authorized) {
+        const LPARAM keyInfo =
+            static_cast<LPARAM>(MapVirtualKeyW('A' + letter, MAPVK_VK_TO_VSC)) << 16;
+        _DispatchLetterJump(pContext, 'A' + letter, keyInfo);
+      }
       return S_OK;
     }
   }
@@ -463,7 +542,11 @@ BOOL WeaselTSF::_InitPreservedKey() {
 void WeaselTSF::_UninitPreservedKey() {
   _novaLetterJumpHasFocus = FALSE;
   _novaLetterJumpAborted = TRUE;
-  _novaLetterJumpAltConsumed = false;
+  _novaLetterJumpCandidates = {};
+  _novaLetterJumpDispatch.clear();
+  _novaLetterJumpAppliedScope = static_cast<DWORD>(-1);
+  _novaLetterJumpAppliedLetters = {};
+  _novaLetterJumpAltBypass = false;
   _novaLetterJumpAltKey = 0;
   _novaLetterJumpAltExtended = false;
   _RefreshLetterJumpPreservedKeys();

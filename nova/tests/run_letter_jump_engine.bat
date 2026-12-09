@@ -20,7 +20,7 @@ if not exist "%DATA_DIR%\build\nova.schema.yaml" (echo Missing compiled shared d
 if exist "%USER_DIR%" (echo User directory must be fresh: %USER_DIR% & popd & exit /b 1)
 if not exist "%RUNTIME_DIR%\rime.dll" if not exist "%RUNTIME_DIR%\output\rime.dll" (echo Missing runtime rime.dll: %RUNTIME_DIR% & popd & exit /b 1)
 if not exist build\letter-jump-engine mkdir build\letter-jump-engine
-cl /nologo /std:c++17 /EHsc /W4 /WX /Iinclude /I"%API_INCLUDE%" nova/tests/letter_jump_engine_test.cpp /Fo:build/letter-jump-engine/test.obj /Fe:build/letter-jump-engine/test.exe
+cl /nologo /std:c++17 /EHsc /W4 /WX /utf-8 /UNDEBUG /Iinclude /I"%API_INCLUDE%" nova/tests/letter_jump_engine_test.cpp /Fo:build/letter-jump-engine/test.obj /Fe:build/letter-jump-engine/test.exe
 if errorlevel 1 (popd & exit /b 1)
 build\letter-jump-engine\test.exe "%DATA_DIR%" "%USER_DIR%" "%RUNTIME_DIR%"
 set "TEST_RESULT=%errorlevel%"
@@ -28,7 +28,7 @@ echo Rime test user data and logs: %USER_DIR%
 popd
 exit /b %TEST_RESULT%
 :compile_only
-cl /nologo /std:c++17 /EHsc /W4 /WX /Zs /Iinclude /I"%API_INCLUDE%" nova/tests/letter_jump_engine_test.cpp
+cl /nologo /std:c++17 /EHsc /W4 /WX /utf-8 /UNDEBUG /Zs /Iinclude /I"%API_INCLUDE%" nova/tests/letter_jump_engine_test.cpp
 set "TEST_RESULT=%errorlevel%"
 popd
 exit /b %TEST_RESULT%
