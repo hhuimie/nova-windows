@@ -364,6 +364,13 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
   if (modifierSlot >= 0) {
     const int slot = modifierSlot * 2 + (modifierExtended ? 1 : 0);
     bool& bypass = _novaModifierEdgeBypass[slot];
+    // Nova 最高优先级模式:每一次**新的**按下(不是重复)都要重新抢位 ——
+    // 别的全局钩子(例如每 30 分钟 Reload 一次的 AutoHotkey)会重装自己的钩子
+    // 从而排到我们前面,只在"首次判定"时抢一次是不够的。
+    if (!keyUp && (lParam & 0x40000000u) == 0 &&
+        (LetterJumpConfiguredModifier() & modifierGroup) != 0 &&
+        _LetterJumpArmed())
+      nova::keyhook::OnModifierPressed();
     bool& judged = _novaModifierEdgeJudged[slot];
     const char* bypassDecision =
         modifierGroup == nova::tsf::kAlt ? "alt_bypass" : "ctrl_bypass";
@@ -441,9 +448,6 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
       // accelerator. The edge is still kept out of ascii_composer (matched
       // letters are routed separately), so Rime never sees it as ordinary
       // input.
-      // Nova 最高优先级模式:就在这一刻装上低层钩子 —— 装上的瞬间它是最新安装的,
-      // 天然排在别的全局钩子之前,紧跟的那个字母键会先被我们拿到。
-      nova::keyhook::OnModifierPressed();
       *pfEaten = TRUE;
       // Nova trace: the modifier edge was eaten by the IME (pfEaten=1).
       nova::trace::Decision(bypassDecision, true, false, true);
