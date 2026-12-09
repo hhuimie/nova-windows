@@ -59,8 +59,16 @@ def build_and_run(arch):
         raise ValueError("cl required; run from a VS Developer Command Prompt")
     BUILD.mkdir(parents=True, exist_ok=True)
     # the production file only needs windows.h; the real stdafx.h pulls in ATL.
+    # The stub has to provide what the real stdafx.h provides: the SDK
+    # only exposes KEY_WOW64_32KEY / KEY_WOW64_64KEY when _WIN32_WINNT is
+    # declared, and the production file reads the switch through both views.
     (BUILD / "stdafx.h").write_text(
-        "// test stub: the production file only needs windows.h\n", encoding="ascii")
+        "#pragma once\n"
+        "#ifndef _WIN32_WINNT\n"
+        "#define _WIN32_WINNT 0x0A00\n"
+        "#endif\n"
+        "#include <Windows.h>\n",
+        encoding="ascii")
     shutil.copyfile(SOURCE, BUILD / "NovaKeyHook.cpp")
     exe = BUILD / ("key_hook_decision_%s.exe" % arch)
     obj = BUILD / ("key_hook_decision_%s.obj" % arch)
