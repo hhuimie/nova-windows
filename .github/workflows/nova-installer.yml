@@ -24,6 +24,7 @@ jobs:
           python3 -B -I nova/tests/run_letter_jump_tsf_boundary_test.py --self-test
           python3 -B -I nova/tests/run_letter_jump_trace_test.py --self-test
           python3 -B -I nova/tests/run_d2d_lifetime_test.py --self-test
+          python3 -B -I nova/tests/run_key_hook_decision_test.py --self-test
 
   installer:
     needs: source-tests
@@ -35,8 +36,8 @@ jobs:
         working-directory: nova-build/nova-windows
     env:
       NOVA_ROOT: ${{ github.workspace }}\nova-build
-      NOVA_VERSION: 1.0.5.11-locator
-      NOVA_VI_VERSION: 1.0.5.11
+      NOVA_VERSION: 1.0.5.12-locator
+      NOVA_VI_VERSION: 1.0.5.12
       NOVA_MACOS_COMMIT: 189a5dba2676e959496fc9e4c7659256d2ff5049
     steps:
       - name: Check out mainline-based locator source
@@ -98,6 +99,12 @@ jobs:
           python -B -I nova/tests/run_d2d_lifetime_test.py --arch x64
           if ($LASTEXITCODE -ne 0) { throw 'D2D object lifetime regression failed' }
 
+      - name: Run highest-priority key hook decision regression
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -B -I nova/tests/run_key_hook_decision_test.py --arch x64
+          if ($LASTEXITCODE -ne 0) { throw 'Key hook decision regression failed' }
+
       - name: Build x64 and Win32 binaries from this commit
         run: |
           $ErrorActionPreference = 'Stop'
@@ -121,22 +128,22 @@ jobs:
         timeout-minutes: 5
         run: >-
           ./nova/tests/installer_smoke.ps1
-          -Installer ./output/archives/Nova-1.0.5.11-locator-installer.exe
+          -Installer ./output/archives/Nova-1.0.5.12-locator-installer.exe
           -BuildSources ./output/archives/BUILD-SOURCES.json
 
       - name: Verify locator settings UI and persistence
         timeout-minutes: 3
         run: >-
           ./nova/tests/settings_ui_smoke.ps1
-          -Deployer "$env:RUNNER_TEMP/Nova Installer Acceptance/nova-1.0.5.11-locator/WeaselDeployer.exe"
+          -Deployer "$env:RUNNER_TEMP/Nova Installer Acceptance/nova-1.0.5.12-locator/WeaselDeployer.exe"
           -Receipt "$env:NOVA_ROOT/logs/settings-ui-smoke.json"
 
       - name: Upload installer, checksum and build sources
         uses: actions/upload-artifact@v4
         with:
-          name: Nova-1.0.5.11-locator-${{ github.sha }}
+          name: Nova-1.0.5.12-locator-${{ github.sha }}
           path: |
-            nova-build/nova-windows/output/archives/Nova-1.0.5.11-locator-installer.exe
+            nova-build/nova-windows/output/archives/Nova-1.0.5.12-locator-installer.exe
             nova-build/nova-windows/output/archives/SHA256SUMS
             nova-build/nova-windows/output/archives/BUILD-SOURCES.json
           if-no-files-found: error

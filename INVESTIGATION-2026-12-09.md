@@ -209,7 +209,237 @@ CI run 48278485743 在新增的 D2D 回归步骤上失败，暴露了一个**未
 - **仍未判定**：完整对象图里究竟还有哪个对象被算作 outstanding。harness 的对象图只是**近似**（它保留了未释放的 D3D immediate context、创建了没有活动 composition target 的 composition device），所以这里的断点**不能直接等同于生产代码有泄漏**。
 - 处置：CI 保留**确定性门禁**（源码契约检查 + 无 device context 那一对：修复后必须干净退出、修复前必须被断点），**完整对象图判定改为 WARN 不再卡构建**，并在报告里留档为待专项取证项（需要 PDB 符号与专项会话）。
 - **对用户的实际影响有限且方向明确**：出货构建把调试级别固定为 `D2D1_DEBUG_LEVEL_NONE`，调试层**根本不会被载入宿主进程**（子代理 F 探针实测 `d2d1debug3.dll` 不被加载）→ **“宿主被 DebugBreak 打死”这条机制在出货版本上不可能发生**。未决的是“是否还有残留泄漏”，不影响宿主稳定性。
-## 14. 本轮遗留与下一会话入口
+
+## 15. 追加：真实宿主根因之二 —— AHK 全局热键在输入法之上拦截
+
+用户 2026-12-09 18:37 在 `D:\Other\Notepad2-mod\Notepad2.exe` 实测：Alt 边沿被吞(不再弹菜单栏 ✓),但 `Alt+W` 毫无反应。匿名 trace 给出决定性证据：
+
+```
+ts=315454 key_entry phase=Test keyclass=modifier configured_mod=2 physical_mod=2 edge=down
+ts=315454 route_decision decision=alt_bypass authorized=1 pfEaten=1     <- Alt 边沿被输入法吞掉
+ts=315454 key_entry phase=Real keyclass=modifier ... pfEaten=1
+ts=315547 key_entry phase=Test keyclass=modifier physical_mod=3 edge=down   <- 期间 Ctrl 也被按下
+...此后没有任何 letter 事件,也没有 preserved 事件...
+```
+
+**字母从未到达输入法**,而 Alt 边沿到了 —— 中间被谁拿走了?用户提示后核对 AHK 脚本 `D:\Other\autohotkey\!)MyHotkey1 v2.0版本.ahk`:
+
+| 行号 | 热键 | 作用 | 是否无条件 |
+|---|---|---|---|
+| 2641-2646 | `!w !s !f !r !a !d` | 音量±3% / 媒体播放暂停·停止·上一曲·下一曲 | **是**(第 12 节,无 `#HotIf`) |
+| 2461-2466 | `!1 !, !. !9 !0 !/` | 全局中文符号 `！，。（）？` | **是**(第 10 节) |
+| 2479-2548 | `$*!h !j !k !l` 及 +/Ctrl 变体 | Vim 风格 Alt 方向键 | 条件(`g_AltNav.Active`) |
+| 88 / 2378 / 2412 / 2421 / 2430 | `!^g !^p ^!= ^!- ^!0` | Ctrl+Alt 组合 | **是** |
+
+**AHK 用键盘钩子(`WH_KEYBOARD_LL`),层级在输入队列之前**:低层钩子 → 输入队列 → TSF 文本服务 → 应用窗口。TSF 的 key event sink 与 preserved key 都在**输入队列之后**,所以 AHK 抢走的组合,输入法在原理上就看不到。**这不是输入法代码能修的缺陷。**
+
+【实测】trace 与该结论完全吻合:
+
+- 42 次成功跳转(`dispatch=1 dispatch_owner=ime`、`preserved_pfEaten=1`)全部来自 **AHK 没有绑定**的字母 —— 应用一个字符都没收到,说明输入法层**确实能完全劫持**;
+- **64 次被输入法吞掉 Alt 边沿的按下,每一次(64/64,无一例外)后面 62–1015ms 内都出现了成功跳转** —— 说明「吞掉 Alt 边沿」并没有破坏框架的 preserved 路由(早期怀疑已被数据否证);
+- 全日志 **0 个**带 Alt 的字母到达路由 —— AHK 绑定的那几个字母根本没进输入法,其余字母由框架的 preserved 路径直接交给输入法(不进 `_RouteLetterJumpKey`,所以也不出现在 key_entry 里)。
+
+**因此「完全劫持」的前提是:该组合不能被任何更上层的东西拥有。** 现实可选路径:
+
+1. **修饰键改 Ctrl**(零改动):AHK 没有绑定任何 Ctrl+字母(只有 `^!` 组合)→ trace 里 44/44 个带 Ctrl 的字母都到达了输入法,27 次 Ctrl 组跳转成功。配合 scope=0(只接管候选首字母)→ `Ctrl+C/V/Z` 不被吞。
+2. **改 AHK 脚本**(用户自己的工具脚本,需其决定):把音量/媒体热键从 `!w` 之类改成不占用字母的键位(例如 `^!w` 组合位、或直接用 `Send("{VolumeUp}")` 绑物理音量键),或用 `#HotIf` 让它们在输入法组字时让路。
+3. 保持 Alt:则 `w s f r a d h j k l 1 0 9 , . /` 这些字母在 Alt 模式下**永远不可用**(h/j/k/l 仅在 Alt 导航模式启用时)。
+
+【可立即自证】在记事本里按 `Alt+W`:如果**系统音量上升了**,就 100% 是 AHK 抢走的。
+
+## 17. 追加：输入栈层级、AHK 放行方案与开源 IME 参考实现
+
+用户诉求：「输入法要最高级别的接管快捷键」。查证结论（官方文档 + 本机 trace + 开源实现三方交叉）：
+
+### 17.1 不可逾越的层级
+
+```
+键盘驱动 → 全局低层键盘钩子 WH_KEYBOARD_LL（AHK、按键精灵等全局钩子）
+          → 系统输入队列 → TSF 文本服务层（ITfKeyEventSink / ITfKeystrokeMgr::PreserveKey）
+          → 应用层（TranslateAccelerator / DefWindowProc / 菜单加速键）
+```
+
+| 层级 | 输入法能不能压过它 | 证据 |
+|---|---|---|
+| 应用层（菜单/加速键） | **能**，而且已经做到 | 本机 trace:42 次成功跳转全部 `preserved_pfEaten=1`、`dispatch_owner=ime` → **应用一个字符都没收到** |
+| TSF 文本服务层 | 输入法就在这一层 | `ITfKeystrokeMgr::PreserveKey` 官方说明:「Preserved keys are registered by TSF text services and provide keyboard shortcuts to common commands implemented by the TSF text service」 |
+| **全局低层钩子(AHK)** | **不能** | 钩子回调发生在按键进入异步输入队列**之前**；TSF 的 sink 与 preserved key 都在队列之后 → 钩子吞掉的键,输入法在原理上看不见 |
+| 键盘过滤驱动 | 输入法做不到 | 只有驱动层在钩子之前 |
+
+**结论**：「输入法最高优先级接管」在现有 Windows 栈里的上限 = **压过应用、压不过全局低层钩子**。
+
+### 17.2 AHK 侧的放行方案（官方语义）
+
+AutoHotkey v2 官方 Hotkeys 文档：
+
+- `~` 前缀 = 「When the hotkey fires, its key's native function will **not be blocked** (hidden from the system)」→ **热键照常触发,但按键继续往下走**;
+- `$` 前缀 = 「forces the keyboard hook to be used ... prevents the Send function from triggering it」→ **只防 Send 自触发,不会放行按键**（容易被误解）。
+
+因此在 `D:\Other\autohotkey\!)MyHotkey1 v2.0版本.ahk` 里:
+
+```ahk
+; 现状(第 2641-2646 行):吞键,输入法永远看不到
+!w:: SoundSetVolume("+3")
+!s:: SoundSetVolume("-3")
+!f:: Send("{Media_Play_Pause}")
+!r:: Send("{Media_Stop}{Media_Play_Pause}")
+!a:: Send("{Media_Prev}")
+!d:: Send("{Media_Next}")
+
+; 放行版:AHK 仍然执行动作,键继续进系统 → 输入法的 TSF 层接管 → 定位生效,应用收不到
+~!w:: SoundSetVolume("+3")
+~!s:: SoundSetVolume("-3")
+~!f:: Send("{Media_Play_Pause}")
+~!r:: Send("{Media_Stop}{Media_Play_Pause}")
+~!a:: Send("{Media_Prev}")
+~!d:: Send("{Media_Next}")
+```
+
+同理,若要用 `h/j/k/l` 做定位,脚本第 2479-2548 行的 `$*!h` 一族也要去掉 `$`(`$` 仍会吞键)。
+
+### 17.3 开源现代 IME 的参考实现（Metasequoia IME / msime）
+
+参考文件已存盘:`scratch/nova-locator-investigation/msime-KeyEventSink.cpp`（github.com/metasequoiaime/msime,`platforms/windows/tsf/Key/KeyEventSink.cpp`）。可借鉴三点:
+
+1. **候选/字符集热键是在 TSF key event sink 里认领的**（`OnTestKeyDown`/`OnKeyDown` + `IsCharacterSetShortcut(code, modifiers)` + `GetAsyncKeyState` 取修饰键），与 Nova 现有做法同层;
+2. **修饰键用 `GetAsyncKeyState` 实时取**，而不是只信消息里的键状态 —— 这点比 Nova 现在的「按下那一刻的物理集合」更稳，可考虑照做;
+3. **只有在 sink 根本看不到事件时**才升级到键盘钩子：它为「裸 Shift 松开」装了 `SetWindowsHookExW(WH_KEYBOARD, ..., GetCurrentThreadId())`（**线程内钩子**，`CallNextHookEx` 串联），因为裸 Shift 的抬起不产生键消息。注意它用的是 `WH_KEYBOARD`（线程级）而不是 `WH_KEYBOARD_LL`（全局级）—— 即便是现代 IME，也没有去抢全局钩子那一层。
+
+### 17.4 本轮待办
+
+- AHK 脚本加 `~` 的补丁:由主代理出补丁文件,**用户自己决定是否应用**(日常工具脚本,不能代改);
+- 定位修饰键改为 Ctrl + scope=0(零改动方案,AHK 无 Ctrl+字母热键);
+- 改完后用匿名 trace 复验:预期 `Alt+W` 出现 `preserved` 事件与 `dispatch`,且应用收不到字母。
+
+## 19. 追加：能否用驱动盖过 AHK（以及用户态的唯一办法）
+
+用户追问：「不能添加驱动盖过 AHK 吗？」查证结论：
+
+### 19.1 驱动路线：技术上可行，工程上不成比例
+
+- **键盘过滤驱动**(KMDF `EvtKeyboardFilterKey` / 键盘类驱动过滤器栈)位于**键盘类驱动之下、输入队列之下**,因此**低于所有用户态低层钩子** → **确实能盖过 AHK**。
+- 但 AHK 的 `WH_KEYBOARD_LL` 是**用户态**实现(win32k 回调),驱动层严格更低 —— 层级关系成立。
+- 代价(为什么输入法不会这么做):
+  1. **签名与分发**:Win10 1607 起新内核驱动必须微软签名(attestation)或测试签名(需关 Secure Boot / 测试模式)→ 要作为输入法功能分发,需要一条签名流水线 + 独立安装器 + 企业策略兼容(大量环境禁止未批准驱动);
+  2. **架构错位**:TSF DLL 活在宿主应用进程里,驱动是全系统级的 → 需要内核↔用户态 IPC 通道,并定义「某个时刻哪个宿主进程的 IME 实例拥有这个键」;
+  3. **爆炸半径**:驱动一旦吞错键,机器会**无法打字、无法自救**(连卸载都打不出来),调试成本远高于用户态;
+  4. **业界无先例**:没有量产输入法为候选选择分发键盘过滤驱动;微软自家输入法同样在 TSF 层做候选选择,遇到第三方全局钩子一样输(中文输入法社区的经典痛点)。
+
+### 19.2 用户态的唯一办法:自己也装一个低层钩子
+
+- `WH_KEYBOARD_LL` 钩子**按安装顺序倒序调用**(最后安装的先被调用),链式通过 `CallNextHookEx` 传递 → **输入法若在宿主进程里后装一个 LL 钩子,就能排在 AHK 之前**,既能看到 Alt+W,还能直接吞掉(返回 1)让 AHK 完全看不到。
+- 但这只是**竞速,不是保证**:用户的 AHK 脚本第 25 行 `SetTimer(RestartScript, 1800000)` + `Reload()` → **AHK 每 30 分钟重装一次钩子**,顺序会被它抢回去;
+- 代价:每个宿主进程都要装一个**全局**钩子(性能、安全软件告警、行为不透明),且定位逻辑要在钩子里再实现一条路径。
+- 结论:可以作为「默认关闭的实验特性」,但不应作为产品默认路径。
+
+### 19.3 务实路线(仍是推荐)
+
+1. **AHK 侧放行**:第 2641-2646 行的 `!w !s !f !r !a !d` 加 `~` 前缀(官方语义:热键照常触发,但按键不被阻止)→ 键继续进系统 → 输入法在 TSF 层用 preserved key 接管并吃掉 → 定位生效、应用收不到;
+2. **选一个没人占用的组合**:修饰键用 Ctrl(AHK 无 Ctrl+字母热键)+ 接管范围 0(只接管候选首字母);
+3. 真要「输入法绝对最高优先级」,只有内核过滤驱动 —— 代价与风险不成比例,需用户明确决定后才评估。
+
+## 20. 追加：「最高优先级模式」设计（用户提出「按下修饰键时抢一次」）
+
+用户洞察:低层钩子竞速不必用定时器解决 —— **在用户每次按下修饰键时重新抢位**即可。机制与设计:
+
+### 20.1 为什么成立
+
+- `WH_KEYBOARD_LL` **按安装顺序倒序调用** → 重新 `SetWindowsHookEx` 一次就又排到更早安装的钩子前面;
+- **修饰键 down 不会被全局组合热键吞掉**(AHK 的 `!w` 需要字母才触发,裸 Alt 不是热键)→ 我们的钩子**一定能看到修饰键 down** → 这是可靠的重新抢位触发点;
+- 时序:修饰键 down(抢位) → 紧跟的字母 keydown(我们先被调用) → 组合键归我们。
+- 结果:原本 30 分钟一次的竞速被压缩成**每次按键前约 1ms 的一次竞速**。
+
+### 20.2 行为规格
+
+| 状态 | 归属 |
+|---|---|
+| **有候选框(armed)** | 输入法的钩子吞掉整个组合(修饰键 down/up + 字母 down/up)→ **应用与其它全局钩子都收不到**;跳转动作由钩子路径直接驱动(键被吞后 TSF 路径已失效,复用既有引擎侧跳转逻辑) |
+| **没有候选框(unarmed)** | 钩子完全放行 → AHK/其它钩子/应用行为完全不变 |
+
+### 20.3 钩子的生命周期(用户修正:按需装、窗口期存在)
+
+| 时机 | 钩子状态 |
+|---|---|
+| 没有候选框 / 未开启该模式 | **系统上不存在 Nova 的全局钩子** |
+| 候选框出现(armed) | 安装 `WH_KEYBOARD_LL` → 此刻它就是最新安装的 → **天然排在 AHK 等更早安装的钩子之前** |
+| armed 窗口内用户按下修饰键 | 重新装一次(Unhook + Set)以抢回顺序 → 兜住「组字期间 AHK 恰好 Reload」的窄窗口 |
+| 组字结束 / 失焦 / 关闭 IME / 进程退出 | 立刻卸载 → 系统回到无 Nova 钩子状态 |
+
+要点:
+
+- **常见情形根本没有竞速** —— 我们是在候选框出现那一刻才装的钩子,那时它最新;「按下修饰键抢一次」只是兜底;
+- **非组字期间系统上不存在 Nova 的全局钩子** → 对 AHK、应用、安全软件零影响,风险面比常驻方案小一个量级;
+- 装/拆时机挂在已有的生命周期信号上(`composition_start` / `composition_commit` / `composition_abort` / `focus_change`),不另造状态机;
+- 拆钩子必须幂等且并发安全(回调进行中拆也不能崩,fail open)。
+
+### 20.4 钩子的性能账与「是否常驻」的取舍
+
+| 维度 | 数字/结论 |
+|---|---|
+| 钩子回调成本 | 用户态钩子,每个系统按键回调我们一次(投递到宿主进程的消息);回调只做「读原子快照 + 位运算」,**几微秒级**;按键频率上限 10–20 次/秒 → 可忽略 |
+| 装/拆成本 | `SetWindowsHookEx`/`UnhookWindowsHookEx` 是纯用户态链表操作,微秒级;每分钟几次的频率无所谓 → **卸载没有性能问题** |
+| 安全阀 | 宿主进程卡死时,系统在 `LowLevelHooksTimeout`(默认 30 秒)后自动摘掉钩子 → 不会永久残留、不会拖慢系统;但会导致该模式下功能静默失效 |
+| 每次按键的额外开销 | 每个按键多一次跨进程消息投递到宿主进程,约几十微秒 |
+
+**结论:性能上按需装与常驻没有差别。常驻与否是信任/兼容性问题,不是性能问题**:
+
+- 常驻的全局键盘钩子会被安全软件 / 反作弊 / 企业策略关注,可能触发拦截或告警;
+- 「输入法一直在监听键盘」对普通用户是心理负担;
+- 窗口期存在时,非组字期间系统上完全没有 Nova 的钩子 → 零影响;
+- 建议做成两个选项让用户自己选(「组字期间装」/「始终装」),并在交付说明里写明两条代价。
+
+**重装(按下修饰键抢位)的顺序**:不要「先卸后装」(中间有空窗,可能漏键)。正确做法:**先装新钩子,再卸旧钩子**,并用 **generation 计数**让旧实例在回调里发现自己已过期就立刻 `CallNextHookEx` 放行 → 既无空窗,也不会重复处理。
+
+### 20.5 实现要点
+
+- 钩子回调只做轻活:读 vk/掩码 + 查 TSF 层写入的**原子状态快照**(武装状态/候选集合大小/配置修饰键);
+- 看到修饰键 down → 置 `rearm_pending` 并 post 消息给自己 → **回调返回后**再做 `UnhookWindowsHookEx` + `SetWindowsHookEx`(不能在回调里换句柄)→ 抢回最前;
+- 吞键后的跳转动作**不在钩子回调里同步做 IPC**(钩子里禁止文件 I/O / IPC / 日志写),而是记录后交由宿主进程的 UI 消息线程走既有下游;
+- 与 TSF 路径**去重**:共享按组合身份的标记,防止两边各跳一次;
+- **fail open**:装不上/状态不可用/任何异常 → 一律放行,现有 TSF 路径仍可用;
+- **默认关闭**:全局钩子影响每个宿主进程,必须用户显式开启(`NovaLetterJumpPriority=1` + 设置界面选项,文案要写清代价)。
+
+### 20.4 仍然压不过的
+
+- 键盘过滤驱动(需微软签名)、以及在**我们抢位之前**就已经先处理的其它钩子(窗口约 1ms)。
+
+## 21. 追加：「最高优先级模式」已实现（主线程亲自落地，代理两次跑空后接手）
+
+### 21.1 新增文件
+
+| 文件 | 内容 |
+|---|---|
+| `include/NovaKeyHook.h` | 共享快照(原子)、纯判定函数 `Decide(Event, Snapshot, heldMask)`、安装/卸载/换手 API、组合键回调接口 |
+| `WeaselTSF/NovaKeyHook.cpp` | `WH_KEYBOARD_LL` 钩子过程、装/拆、**先装新再卸旧**的换手 + generation 计数、原子状态、fail-open |
+| `nova/tests/key_hook_decision_test.cpp` | 判定单测(直接编译**生产实现**) |
+| `nova/tests/run_key_hook_decision_test.py` | 运行器:复制生产实现 + stub stdafx.h → 编译 → 运行;`--self-test` 做源码契约检查 |
+
+### 21.2 接线(默认关闭,关闭时行为零变化)
+
+- `WeaselTSF/KeyEventSink.cpp`:新增 `_RefreshLetterJumpKeyHook()`(发布 armed/配置修饰键/scope/候选集合掩码,状态没变就纯比较不动作)与 `_NovaLetterJumpChord()`(钩子吞掉组合键后驱动定位,复用既有 `_ProcessKeyEvent` + `_UpdateComposition` 下游);
+- `WeaselTSF/Composition.cpp`:`_StartComposition` / `_AbortComposition` 刷新钩子状态;
+- `WeaselTSF/EditSession.cpp`:候选集合更新后刷新(装/拆钩子的时机);
+- `WeaselTSF/WeaselTSF.cpp`:`ActivateEx` 注册组合键回调,`Deactivate` 注销并卸载钩子;
+- `WeaselTSF/WeaselTSF.vcxproj`:纳入新文件。
+
+### 21.3 开关与语义
+
+- 开关:`HKCU\Software\Nova\NovaLetterJumpPriority` = DWORD 1(**缺省 0 = 关闭**),64/32 两视图都读;
+- 生命周期:**没有候选框 → 系统上不存在 Nova 的全局钩子**;候选框出现 → 装上(此刻最新安装 → 天然排在 AHK 之前);armed 窗口内按下修饰键 → 重新装一次抢回顺序;组字结束/失焦/关闭 → 立刻卸载;
+- 判定:武装 + 修饰键**精确等于**配置值 + 字母在允许集合内 → 吞掉整个组合(修饰键边沿 + 字母),应用与其它全局钩子都收不到;scope=1 的无命中字母**吞键但不动作**;AltGr / 多按 Shift·Win → 放行;
+- fail open:任何异常一律放行;
+- 性能:回调只读原子快照 + 位运算(微秒级);装/拆是用户态链表操作(微秒级);宿主进程卡死时系统会在 `LowLevelHooksTimeout`(默认 30 秒)后自动摘掉钩子。
+
+### 21.4 验收
+
+- 判定单测:**x64 实跑通过**(`PASS: key hook decision covers armed/unarmed, exact modifier match, AltGr, scope 0/1, modifier edges, release pairing, Ctrl+Alt and left/right symmetry`),编译的是生产实现本体;
+- 既有四套回归(官方回调 / 宿主路由 / 边界 / trace):**x64 与 x86 全部 RC=0**(三个 harness 的假类补了 `_RefreshLetterJumpKeyHook` 桩);
+- CI:新增 `run_key_hook_decision_test.py --self-test`(源码契约)与一个 Windows 回归步骤;版本升到 **1.0.5.12-locator**。
+
+### 21.5 协作事故记录
+
+负责本项的代理连续两次「跑空」(没有任何代码落盘),按用户规则先消息重启数次后仍空跑,最终由主线程亲自实现(判定逻辑 + 接线 + 单测 + CI)。
+## 22. 本轮遗留与下一会话入口
 
 - 本报告与全部产物**均未提交**（工作树：`M HANDOFF-LOCATOR-TAKEOVER.md`、`M LETTER-LOCATOR-PATCH.md`、`?? HANDOFF-LOCATOR-HOST-FAILURE.md`、`?? INVESTIGATION-2026-12-09.md`、两个未跟踪 output 目录）。
 - 真实宿主验收状态：**仍未通过**。

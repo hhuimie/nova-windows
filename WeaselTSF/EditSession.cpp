@@ -21,6 +21,8 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
                 context->nova.tree, context->nova.input, context->nova.qp_raw,
                 context->nova.qp_map)
           : nova::tsf::LetterJumpCandidateSets{};
+  // Nova 最高优先级模式:候选集合变了 → 刷新钩子状态(装上/拆掉低层钩子)。
+  _RefreshLetterJumpKeyHook();
   _RefreshLetterJumpPreservedKeys();
   _UpdateLanguageBar(_status);
 

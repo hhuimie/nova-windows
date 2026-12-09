@@ -5,6 +5,7 @@
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include "WeaselTSF.h"
+#include <NovaKeyHook.h>
 #include "CandidateList.h"
 #include "LanguageBar.h"
 #include "Compartment.h"
@@ -97,6 +98,9 @@ STDMETHODIMP WeaselTSF::Activate(ITfThreadMgr* pThreadMgr,
 }
 
 STDMETHODIMP WeaselTSF::Deactivate() {
+  // Nova 最高优先级模式:卸载低层钩子,系统上不留 Nova 的全局钩子。
+  nova::keyhook::SetChordHandler(nullptr);
+  nova::keyhook::Uninstall();
   _UninitPreservedKey();
   m_client.EndSession();
 
@@ -126,6 +130,8 @@ STDMETHODIMP WeaselTSF::ActivateEx(ITfThreadMgr* pThreadMgr,
                                    TfClientId tfClientId,
                                    DWORD dwFlags) {
   LoadWeaselLogLevelFromRegistry();
+  // Nova 最高优先级模式:注册组合键处理函数(低层钩子吞掉组合键后由它驱动定位)。
+  nova::keyhook::SetChordHandler(&WeaselTSF::_NovaLetterJumpChord);
   com_ptr<ITfDocumentMgr> pDocMgrFocus;
   _activateFlags = dwFlags;
 

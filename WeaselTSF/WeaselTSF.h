@@ -251,6 +251,22 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   // Real 阶段必须沿用同一判定，不能在一次按下的中途翻转归属。
   bool _novaModifierEdgeBypass[12] = {};
   bool _novaModifierEdgeJudged[12] = {};
+
+  // Nova 最高优先级模式:把「武装状态 + 候选集合 + 配置修饰键」发布给低层钩子。
+  // 只在有候选框的窗口期装上钩子,组字结束就拆掉;默认关闭(注册表开关)。
+  struct LetterJumpHookState {
+    bool armed = false;
+    unsigned configured = 0;
+    unsigned scope = 0;
+    unsigned candidateMask = 0;
+    bool operator==(const LetterJumpHookState& other) const {
+      return armed == other.armed && configured == other.configured &&
+             scope == other.scope && candidateMask == other.candidateMask;
+    }
+  };
+  void _RefreshLetterJumpKeyHook();
+  static void _NovaLetterJumpChord(int letterIndex, unsigned modifierMask);
+  LetterJumpHookState _novaLetterJumpHookState;
   // Nova 补注入状态机：被吞掉的修饰键边沿、等待抬起的物理键、合成事件队列。
   nova::tsf::LetterJumpReinject _novaReinject;
 

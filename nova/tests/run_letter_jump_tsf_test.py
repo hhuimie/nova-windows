@@ -73,6 +73,14 @@ class WeaselTSF {
   STDMETHODIMP OnTestKeyUp(ITfContext*,WPARAM,LPARAM,BOOL*);
   STDMETHODIMP OnKeyUp(ITfContext*,WPARAM,LPARAM,BOOL*);
   STDMETHODIMP OnPreservedKey(ITfContext*,REFGUID,BOOL*);
+  // Nova 最高优先级模式:钩子状态发布(测试里不需要真实钩子)。
+  struct LetterJumpHookState {
+    bool armed=false; unsigned configured=0; unsigned scope=0; unsigned candidateMask=0;
+    bool operator==(const LetterJumpHookState& o) const {
+      return armed==o.armed&&configured==o.configured&&scope==o.scope&&candidateMask==o.candidateMask; }
+  };
+  LetterJumpHookState _novaLetterJumpHookState;
+  void _RefreshLetterJumpKeyHook(){}
 };
 // @METHODS@
 static void check(bool v,const char* why){if(!v){std::fprintf(stderr,"FAIL: %s\n",why);std::exit(2);}}

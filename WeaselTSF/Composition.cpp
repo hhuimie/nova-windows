@@ -63,6 +63,8 @@ STDMETHODIMP CStartCompositionEditSession::DoEditSession(TfEditCookie ec) {
 
 void WeaselTSF::_StartComposition(com_ptr<ITfContext> pContext,
                                   BOOL fCUASWorkaroundEnabled) {
+  // Nova 最高优先级模式:组字状态变化时刷新钩子状态。
+  _RefreshLetterJumpKeyHook();
   // Nova trace: 组字开始（只有计数和修饰键掩码，没有输入内容）。
   if (nova::trace::Enabled())
     nova::trace::Composition(
@@ -450,6 +452,8 @@ STDMETHODIMP WeaselTSF::OnCompositionTerminated(TfEditCookie ecWrite,
 }
 
 void WeaselTSF::_AbortComposition(bool clear) {
+  // Nova 最高优先级模式:组字中止时拆掉低层钩子。
+  _RefreshLetterJumpKeyHook();
   // Nova trace: 组字中止（只有计数和修饰键掩码，没有输入内容）。
   if (nova::trace::Enabled())
     nova::trace::Composition(

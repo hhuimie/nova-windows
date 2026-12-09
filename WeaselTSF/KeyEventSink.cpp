@@ -6,6 +6,7 @@
 #include "ResponseParser.h"
 #include <NovaOptions.h>
 #include <NovaLetterJumpTrace.h>
+#include <NovaKeyHook.h>
 #include <NovaLetterJumpReinject.h>
 #include <resource.h>
 
@@ -228,6 +229,48 @@ const std::array<bool, 26>& WeaselTSF::_LetterJumpLetters() const {
   return _novaLetterJumpCandidates.forMode(nova::letter_jump_mode());
 }
 
+// Nova 最高优先级模式:把当前状态发布给低层钩子,并按需装/拆钩子。
+// 状态没变就直接返回(避免每次按键都去读注册表)。
+void WeaselTSF::_RefreshLetterJumpKeyHook() {
+  const auto& letters = _LetterJumpLetters();
+  unsigned mask = 0;
+  for (int index = 0; index < 26; ++index) {
+    if (letters[index])
+      mask |= (1u << index);
+  }
+  LetterJumpHookState state;
+  state.armed = _status.composing && !_status.ascii_mode &&
+                _novaLetterJumpHasFocus && !_novaLetterJumpAborted &&
+                !_IsKeyboardDisabled() && mask != 0;
+  state.configured = LetterJumpConfiguredModifier();
+  state.scope = nova::letter_jump_scope();
+  state.candidateMask = mask;
+  if (state == _novaLetterJumpHookState)
+    return;
+  _novaLetterJumpHookState = state;
+  nova::keyhook::UpdateArmed(state.armed, state.configured, state.scope,
+                             state.candidateMask);
+}
+
+// 最高优先级模式:钩子吞掉了组合键之后,由这里驱动定位动作(与普通按键路径
+// 同一线程)。
+void WeaselTSF::_NovaLetterJumpChord(int letterIndex, unsigned modifierMask) {
+  (void)modifierMask;
+  if (letterIndex < 0 || letterIndex > 25)
+    return;
+  com_ptr<ITfContext> context = _novaLetterJumpContext;
+  if (!context)
+    return;
+  const WPARAM key = static_cast<WPARAM>('A' + letterIndex);
+  const LPARAM keyInfo =
+      static_cast<LPARAM>(MapVirtualKeyW(key, MAPVK_VK_TO_VSC)) << 16;
+  _fTestKeyDownPending = FALSE;
+  _fTestKeyUpPending = FALSE;
+  BOOL ignored = FALSE;
+  _ProcessKeyEvent(key, keyInfo, &ignored);
+  _UpdateComposition(context, true);
+}
+
 // Nova 武装状态：输入法侧有候选框且定位可用。
 // 与 _LetterJumpAuthorized 的唯一差别是不要求 pContext == _novaLetterJumpContext，
 // 也不要求 GetTop() == pContext：Alt 边沿可能被宿主投递到另一个 context，
@@ -264,6 +307,8 @@ void WeaselTSF::_DispatchLetterJump(ITfContext* pContext, WPARAM key,
 
 bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
                                     LPARAM lParam, BOOL* pfEaten, bool realEvent) {
+  // Nova 最高优先级模式:状态变化时装/拆低层钩子(状态没变时这里是纯比较)。
+  _RefreshLetterJumpKeyHook();
   // Nova trace: 按键入口只记类别和修饰键掩码（没有字母、扫描码或输入内容）。
   if (nova::trace::Enabled())
     nova::trace::KeyEntry(realEvent ? "Real" : "Test",

@@ -132,6 +132,14 @@ class WeaselTSF {
   STDMETHODIMP OnPreservedKey(ITfContext*, REFGUID, BOOL*);
   BOOL _InitPreservedKey();
   void _UninitPreservedKey();
+  // Nova 最高优先级模式:钩子状态发布(测试里不需要真实钩子)。
+  struct LetterJumpHookState {
+    bool armed=false; unsigned configured=0; unsigned scope=0; unsigned candidateMask=0;
+    bool operator==(const LetterJumpHookState& o) const {
+      return armed==o.armed&&configured==o.configured&&scope==o.scope&&candidateMask==o.candidateMask; }
+  };
+  LetterJumpHookState _novaLetterJumpHookState;
+  void _RefreshLetterJumpKeyHook(){}
 };
 // 槽位编号与生产实现一致：vk 序号（Ctrl:0/1/2，Alt:3/4/5）× extended 位。
 static int edgeSlot(WPARAM vk,bool extended){
