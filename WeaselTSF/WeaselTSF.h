@@ -5,6 +5,7 @@
 #include <WeaselIPCData.h>
 #include <NovaCapsShift.h>
 #include <NovaLetterJumpTSF.h>
+#include <NovaLetterJumpReinject.h>
 
 class CCandidateList;
 class CLangBarItemButton;
@@ -196,6 +197,9 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   unsigned _LetterJumpPhysicalModifiers();
   bool _RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
                            LPARAM lParam, BOOL* pfEaten, bool realEvent);
+  // Nova 补注入：把一条完整的快捷键（修饰键 down → 键 down → 键 up → 修饰键 up）
+  // 用 SendInput 送回应用。一批之内自平衡，不给应用留下按住的修饰键。
+  void _NovaSendChord(const std::vector<nova::tsf::LetterJumpChordEvent>& events);
 
   BOOL _InitLanguageBar();
   void _UninitLanguageBar();
@@ -237,15 +241,18 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   DWORD _novaLetterJumpAppliedScope = static_cast<DWORD>(-1);
   std::array<bool, 26> _novaLetterJumpAppliedLetters = {};
   BOOL _novaLetterJumpRegistrationRetry = TRUE;
-  // Nova 字母定位的 Alt 边沿闩锁。
-  // _novaLetterJumpAltBypass 为真表示：这一次 Alt 按下已经被输入法吞掉
-  // （应用看不到 Alt 的 down/up），因此配对的 up 也必须由输入法吞掉。
-  // _novaLetterJumpAltOwnedPending 为真表示：这一次按下的归属还没被释放，
+  // Nova 字母定位的修饰键边沿闩锁（六个 vk：Ctrl/Alt 各左右两侧）。
+  // 槽位编号 = vk 序号（Ctrl: 0/1/2，Alt: 3/4/5）× extended 位（0=左/通用，1=右），
+  // 共 12 组；每个 (vk, extended) 组合各自独立记录，
+  // 所以「左 Ctrl 的 down」永远不会被「右 Ctrl 的 up」配对吃掉。
+  // _novaModifierEdgeBypass 为真表示：这一次按下已经被输入法吞掉
+  // （应用看不到它的 down/up），因此配对的 up 也必须由输入法吞掉。
+  // _novaModifierEdgeJudged 为真表示：这一次按下的归属已经判定过，
   // Real 阶段必须沿用同一判定，不能在一次按下的中途翻转归属。
-  bool _novaLetterJumpAltBypass = false;
-  WPARAM _novaLetterJumpAltKey = 0;
-  bool _novaLetterJumpAltExtended = false;
-  bool _novaLetterJumpAltOwnedPending = false;
+  bool _novaModifierEdgeBypass[12] = {};
+  bool _novaModifierEdgeJudged[12] = {};
+  // Nova 补注入状态机：被吞掉的修饰键边沿、等待抬起的物理键、合成事件队列。
+  nova::tsf::LetterJumpReinject _novaReinject;
 
   com_ptr<ITfContext> _pEditSessionContext;
   std::wstring _editSessionText;

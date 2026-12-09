@@ -110,7 +110,8 @@ def main():
             body = extract(source, name, r"STDMETHODIMP WeaselTSF::")
             assert "nova::trace" not in body, name + ": official callback must stay untouched"
         assert "nova::trace::KeyEntry" in code
-        assert 'nova::trace::Decision("alt_bypass"' in code
+        assert 'nova::trace::Decision(bypassDecision' in code
+        assert '"alt_bypass", "ctrl_bypass"' in code
         assert 'nova::trace::Decision("letter_passthrough_nomodifier"' in code
         assert 'nova::trace::Decision("letter_eaten_authorized"' in code
         assert 'nova::trace::Decision("letter_eaten_not_authorized"' in code

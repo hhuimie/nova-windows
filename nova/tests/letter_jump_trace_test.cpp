@@ -24,6 +24,7 @@
 
 #include <NovaLetterJumpTSF.h>
 #include <NovaLetterJumpTrace.h>
+#include <NovaLetterJumpReinject.h>
 
 // ---------------------------------------------------------------------------
 // 假边界（COM / 键盘 / 引擎）
@@ -126,10 +127,13 @@ class WeaselTSF {
   DWORD _novaLetterJumpAppliedScope = static_cast<DWORD>(-1);
   std::array<bool, 26> _novaLetterJumpAppliedLetters{};
   BOOL _novaLetterJumpRegistrationRetry = TRUE;
-  bool _novaLetterJumpAltBypass = false;
-  WPARAM _novaLetterJumpAltKey = 0;
-  bool _novaLetterJumpAltExtended = false;
-  bool _novaLetterJumpAltOwnedPending = false;
+  // H2: 修饰键边沿闩锁，按 (vk, extended) 组合独立记账（12 组）。
+  bool _novaModifierEdgeBypass[12]{};
+  bool _novaModifierEdgeJudged[12]{};
+  // J: 补注入状态机与注入批次记录（生产实现用 SendInput，测试只记录批次）。
+  nova::tsf::LetterJumpReinject _novaReinject;
+  std::vector<std::vector<nova::tsf::LetterJumpChordEvent>> chords;
+  void _NovaSendChord(const std::vector<nova::tsf::LetterJumpChordEvent>& events){chords.push_back(events);}
   BOOL _novaLetterJumpHasFocus = FALSE;
   BOOL _novaLetterJumpAborted = TRUE;
   com_ptr<ITfContext> _novaLetterJumpContext;
@@ -303,8 +307,9 @@ static const char* const kPhaseValues[] = {"Test", "Real", "Preserved"};
 static const char* const kKeyClassValues[] = {"letter", "modifier", "other"};
 static const char* const kEdgeValues[] = {"down", "up"};
 static const char* const kDecisionValues[] = {
-    "alt_bypass", "letter_passthrough_nomodifier", "letter_eaten_authorized",
+    "alt_bypass", "ctrl_bypass", "letter_passthrough_nomodifier", "letter_eaten_authorized",
     "letter_eaten_not_authorized", "letter_held_branch", "not_a_letter",
+    "miss_reinject", "synthetic_passthrough",
     "other"};
 static const char* const kOwnerValues[] = {"ime"};
 static const char* const kSkippedValues[] = {"not_in_candidate_set"};
@@ -494,8 +499,12 @@ static void RunSequence(WeaselTSF& ime, ITfContext& context) {
   ime._RouteLetterJumpKey(&context, VK_MENU, 0x38, &eaten, false);
   ime._RouteLetterJumpKey(&context, VK_MENU,
                           static_cast<LPARAM>(0x38) | 0x80000000u, &eaten, true);
+  // 5b) 配置成 Ctrl 时 Ctrl 边沿同样归输入法：down/up 都被吞掉。
   configuredOption = 4;
   ime.physicalModifiers = 1;
+  ime._RouteLetterJumpKey(&context, VK_CONTROL, 0x1d, &eaten, false);
+  ime._RouteLetterJumpKey(&context, VK_CONTROL,
+                          static_cast<LPARAM>(0x1d) | 0x80000000u, &eaten, true);
   // 6) 非字母键，以及没有配置 Alt 时的 Alt 键。
   ime._RouteLetterJumpKey(&context, VK_SPACE, 0x39, &eaten, false);
   ime._RouteLetterJumpKey(&context, VK_MENU, 0x38, &eaten, false);
@@ -609,6 +618,8 @@ int main() {
   check(content.find("decision=alt_bypass authorized=1 allowed=0 pfEaten=1") !=
             std::string::npos,
         "trace must record the armed Alt edge as eaten by the IME");
+  check(content.find("decision=ctrl_bypass") != std::string::npos,
+        "trace must record the Ctrl bypass decision");
   check(content.find("decision=other authorized=0 allowed=0 pfEaten=0") !=
             std::string::npos,
         "trace must record an unarmed Alt edge as passed to the host");

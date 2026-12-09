@@ -90,7 +90,11 @@
 | taskmgr.exe-nova.dll-20261209-143725.21476.dmp | 12-09 14:37:25 | 0xC0000005 | **SogouTSF.ime**+0xB54EC | 空虚表解引用；宿主同时加载搜狗/搜狗拼音 |
 | NovaServer.exe.*.dmp ×7 | 12-08 15:06~21:11、12-09 14:10 | 0x80000003 | KERNELBASE 同 RVA | 同一 DebugBreak 机制，栈帧不涉及 rime.dll |
 
-【推断，高置信】断点崩溃的真因是 Nova 自己的 D2D 调试层：`WeaselUI/d2d.cpp:73` 以 `D2D1_DEBUG_LEVEL_INFORMATION` 创建 D2D 工厂，把 `D2D1Debug3.dll` 调试层拉进宿主进程；Nova 候选窗体（建在宿主进程内）一旦有 D2D 对象泄漏，调试层即 `DebugBreak()` **直接打死宿主**。时间线吻合：Notepad2 在 Nova 候选窗体弹出后 **3.6 秒**崩溃（12-08 15:17:50.660 → 15:17:54.264）——**正是用户 12-08 记事本实测时段**。
+【推断，高置信】断点崩溃的真因是 Nova 自己的 D2D 调试层：`WeaselUI/d2d.cpp:73` 以 `D2D1_DEBUG_LEVEL_INFORMATION` 创建 D2D 工厂，把 `D2D1Debug3.dll` 调试层拉进宿主进程；Nova 候选窗体（建在宿主进程内）一旦有 D2D 对象 outstanding，调试层即 `DebugBreak()` **直接打死宿主**。时间线吻合：Notepad2 在 Nova 候选窗体弹出后 **3.6 秒**崩溃（12-08 15:17:50.660 → 15:17:54.264）——**正是用户 12-08 记事本实测时段**。
+
+> **2026-12-09 修正（本条以实测为准，替换早前基于探针的推断）**：子代理 I 用 harness 实测得到调试层断点的两个真实触发条件：
+> ① **进程退出时仍有 outstanding 的 D2D 对象**；② **D2D API 调用失败**（本机 WARP 与硬件驱动下 `dc->CreateBitmap` / `CreateCompatibleRenderTarget` 失败 `0x88982F80`、`CreateSwapChainForComposition` 失败 `0x887A0001`，调试层对失败调用同样断点）。
+> 单纯的「父对象先于子对象释放」**本身不触发**断点（实测两种顺序全释放都是 exit 0，只有留下未释放对象才 `0x80000003`）。因此修复重点是**消除 outstanding 对象**（`cachedIconBitmap` 与 `dc` 纳入统一释放、旧 `dc` 不再跨设备存活、每帧不再新建 3 个 D2D 对象），释放顺序修正同时消除了「子 outlive 父」这一记账违规。
 
 【实测】另外本机同时安装 **搜狗拼音输入法 8.9C** 与 **豆包输入法 1.1.3.7**；taskmgr 的崩溃点就在 SogouTSF.ime → **多输入法共存是“部分应用行为不一致”的现实混淆项**。
 
@@ -178,7 +182,23 @@
 
 【未知】整包编译只能由 CI 证明（本机无 boost 头）；真实宿主行为必须装新包后复测，**本轮尚未验收**。
 
-## 10. 本轮遗留与下一会话入口
+
+## 11. 追加：用户规格落地与后续三处修复
+
+用户在核实过程中给出最终规格：**有候选框时定位快捷键完全归输入法**（修饰键边沿与字母都不下发给应用，应用不得弹菜单或抢加速键）；**不命中时把整个快捷键放行**；**修饰键按用户设置**（Ctrl / Alt / Ctrl+Alt / 关闭）；**左右两侧等价**；「武装时裸按修饰键没反应」**可接受**。
+
+| 修复 | 状态 | 要点 |
+|---|---|---|
+| 修饰键边沿归属泛化 | ✅ 已实现并双架构验收 | 六个 vk 全覆盖；**12 组独立闩锁（槽位 = vk 序号 × 2 + extended 位）**，左 Ctrl 的 down 不会被右 Ctrl 的 up 配对吃掉；判定 = 属于配置集合 + 物理集合（含本键）是配置集合的子集 + 已武装 + 非 AltGr；抬起跟随按下，Test 阶段归属在 Real 阶段沿用，物理重复不重新判定；配置=0 时一律不吞。 |
+| D2D 生命周期与释放顺序 | ✅ 已实现（harness + 源码契约测试） | `cachedIconBitmap` 与 `dc` 纳入统一释放路径；高斯模糊管线改为按需缓存（不再每帧新建 3 个 D2D 对象）；`Reset()` / `~D2D()` / `InitDirect2D()` 的采用顺序统一为「子先于父」。 |
+| scope=0 不命中整条快捷键放行 | ✅ 已实现 | 字母不命中或非字母键时，用 `::SendInput` **成对补注入**完整组合（修饰键 down → 键 down → 键 up → 修饰键 up，修饰键 vk/extended 与被吞那次按下完全一致）；物理键本身被吞掉，应用只收到注入的那一份，**不会出现裸字母插进文档**；合成事件用 FIFO 期望队列 + 1s 超时识别，避免「注入→被吞→再注入」循环；scope=1 保持「吞键但不移动」不注入。设置界面 scope 文案同步改为「当前候选可定位字母（其余整条快捷键放行，默认）」。 |
+| 打包版本校验 | ✅ 已修 | 原先写死 `1.0.5.10`，改为从 `$ViVersion` 推导（否则升版本必挂）。 |
+
+【实测】主线程独立复跑：x64 与 x86 四套测试全部 RC=0（`run_official_tsf_input_test.py` / `run_letter_jump_tsf_test.py` / `run_letter_jump_tsf_boundary_test.py` / `run_letter_jump_trace_test.py`）。宿主路由脚本内的 FAIL 行全部是**变异体必须被杀死的预期输出**（现有 8 个锚点：leak / double / authorize / repeat / alt_eaten / alt_release / ctrl_not_eaten / cross_side_pair）。
+
+【协作事故】首个负责边沿泛化的代理运行约 70 分钟无任何产出、且三条消息未回，按用户要求先消息重启数次后换代理重做（`generalize-modifier-edge` → `modifier-edge-v2`），后者按规格完成。
+
+## 12. 本轮遗留与下一会话入口
 
 - 本报告与全部产物**均未提交**（工作树：`M HANDOFF-LOCATOR-TAKEOVER.md`、`M LETTER-LOCATOR-PATCH.md`、`?? HANDOFF-LOCATOR-HOST-FAILURE.md`、`?? INVESTIGATION-2026-12-09.md`、两个未跟踪 output 目录）。
 - 真实宿主验收状态：**仍未通过**。

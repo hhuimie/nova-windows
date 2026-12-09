@@ -178,7 +178,7 @@ try {
     $result.scope_entries = @([NovaSettingsSmoke]::Entries($scope))
     Assert-True (($result.modifier_entries -join '|') -ceq 'Ctrl（默认）|Alt|Ctrl+Alt|关闭') 'Wrong modifier entries.'
     Assert-True (($result.mode_entries -join '|') -ceq '任意字母|音节首字母 → 音节前（默认）|音节首字母 → 整个音节后') 'Wrong mode entries.'
-    Assert-True (($result.scope_entries -join '|') -ceq '当前候选可定位字母（其余放行，默认）|全部 A-Z（无匹配也拦截）') 'Wrong scope entries.'
+    Assert-True (($result.scope_entries -join '|') -ceq '当前候选可定位字母（其余整条快捷键放行，默认）|全部 A-Z（无匹配也拦截）') 'Wrong scope entries.'
     Assert-True ([NovaSettingsSmoke]::Send($modifier, 0x147, 0, 0) -eq 0) 'Default modifier is not Ctrl.'
     Assert-True ([NovaSettingsSmoke]::Send($mode, 0x147, 0, 0) -eq 1) 'Default mode is not syllable-before.'
     Assert-True ([NovaSettingsSmoke]::Send($scope, 0x147, 0, 0) -eq 0) 'Default scope is not current mode candidate letters.'

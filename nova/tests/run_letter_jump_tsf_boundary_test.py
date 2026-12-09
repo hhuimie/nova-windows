@@ -29,6 +29,7 @@ HARNESS = r'''#include <windows.h>
 #include <cstring>
 #include <cstdlib>
 #include <NovaLetterJumpTrace.h>
+#include <NovaLetterJumpReinject.h>
 // The Nova trace switch is injected as always off: this harness must not
 // write any trace file and must not read the registry.
 static bool NovaTraceAlwaysOff(void*) { return false; }
@@ -102,8 +103,13 @@ class WeaselTSF {
   DWORD _novaLetterJumpAppliedScope=static_cast<DWORD>(-1);
   std::array<bool,26> _novaLetterJumpAppliedLetters{};
   BOOL _novaLetterJumpRegistrationRetry=TRUE;
-  bool _novaLetterJumpAltBypass=false; WPARAM _novaLetterJumpAltKey=0; bool _novaLetterJumpAltExtended=false;
-  bool _novaLetterJumpAltOwnedPending=false;
+  // H2: 修饰键边沿闩锁，按 (vk, extended) 组合独立记账（12 组）。
+  bool _novaModifierEdgeBypass[12]{};
+  bool _novaModifierEdgeJudged[12]{};
+  // J: 补注入状态机与注入批次记录（生产实现用 SendInput，测试只记录批次）。
+  nova::tsf::LetterJumpReinject _novaReinject;
+  std::vector<std::vector<nova::tsf::LetterJumpChordEvent>> chords;
+  void _NovaSendChord(const std::vector<nova::tsf::LetterJumpChordEvent>& events){chords.push_back(events);}
   BOOL _novaLetterJumpHasFocus=FALSE, _novaLetterJumpAborted=TRUE;
   com_ptr<ITfContext> _novaLetterJumpContext;
   com_ptr<ITfContext> _pTextEditSinkContext, _pEditSessionContext;
@@ -127,6 +133,13 @@ class WeaselTSF {
   BOOL _InitPreservedKey();
   void _UninitPreservedKey();
 };
+// 槽位编号与生产实现一致：vk 序号（Ctrl:0/1/2，Alt:3/4/5）× extended 位。
+static int edgeSlot(WPARAM vk,bool extended){
+  int base=-1;
+  switch(vk){case VK_CONTROL:base=0;break;case VK_LCONTROL:base=1;break;case VK_RCONTROL:base=2;break;case VK_MENU:base=3;break;case VK_LMENU:base=4;break;case VK_RMENU:base=5;break;default:break;}
+  if(base<0)return -1;
+  return base*2+(extended?1:0);
+}
 // @HELPERS@
 // @METHODS@
 static void check(bool v,const char* why){if(!v){std::fprintf(stderr,"FAIL: %s\n",why);std::exit(2);}}
@@ -194,12 +207,12 @@ int main(){
     check(newK.preserveCalls==0&&newK.unpreserveCalls==0,"new manager untouched before old cleanup");
     oldK.unpreserveFail[0][7]=false;check(i._InitPreservedKey(),"manager switch succeeds after retry");
     check(i._novaLetterJumpMgr==&newK&&!i._novaLetterJumpOwned[0][7]&&!oldK.present[0][7],"old registrations released before replacement");
-    i._novaLetterJumpAltBypass=true;i._novaLetterJumpAltKey=VK_MENU;i._novaLetterJumpAltExtended=true;
+    i._novaModifierEdgeBypass[edgeSlot(VK_MENU,true)]=true;i._novaModifierEdgeJudged[edgeSlot(VK_MENU,true)]=true;
     i._novaLetterJumpCandidates.any[0]=true;i._novaLetterJumpCandidates.initials[0]=true;i._novaLetterJumpAppliedScope=0;i._novaLetterJumpAppliedLetters[0]=true;
     check(i._novaLetterJumpDispatch.claim(0,nova::tsf::LetterJumpDispatch::Phase::Test,0,nova::tsf::kControl),"seed owned callback state before uninit");
     check(i._novaLetterJumpDispatch.held(0),"seeded callback owns a key before uninit");
     i._UninitPreservedKey();check(i._novaLetterJumpMgr==nullptr,"successful uninit clears manager");
-    check(!i._novaLetterJumpAltBypass&&i._novaLetterJumpAltKey==0&&!i._novaLetterJumpAltExtended,"uninit clears the stale Alt pairing");
+    check(!i._novaModifierEdgeBypass[edgeSlot(VK_MENU,true)]&&!i._novaModifierEdgeJudged[edgeSlot(VK_MENU,true)],"uninit clears the stale modifier pairing");
     check(i._novaLetterJumpCandidates.any==std::array<bool,26>{}&&i._novaLetterJumpCandidates.initials==std::array<bool,26>{}&&i._novaLetterJumpAppliedLetters==std::array<bool,26>{},"uninit clears dynamic candidate cache");
     check(!i._novaLetterJumpDispatch.held(0),"uninit clears callback pairing state");
   }
@@ -241,12 +254,12 @@ int main(){
   { ITfThreadMgr t; ITfKeystrokeMgr k; WeaselTSF i; setup(i,t,k);
     configuredOption=8;configuredScope=0;keyboard[VK_CONTROL]=0;keyboard[VK_MENU]=0x80;
     BOOL eaten=TRUE;
-    check(i._RouteLetterJumpKey(&ctx1,VK_MENU,0,&eaten,false)&&eaten&&i._novaLetterJumpAltBypass&&i._novaLetterJumpAltKey==VK_MENU,"configured Alt down is eaten by the IME and owned");
+    check(i._RouteLetterJumpKey(&ctx1,VK_MENU,0,&eaten,false)&&eaten&&i._novaModifierEdgeBypass[edgeSlot(VK_MENU,false)],"configured Alt down is eaten by the IME and owned");
     const LPARAM up=static_cast<LPARAM>(0x80000000u);
-    eaten=TRUE;check(i._RouteLetterJumpKey(&ctx1,VK_MENU,up,&eaten,false)&&eaten&&i._novaLetterJumpAltBypass,"eaten Test Alt-up keeps the ownership for the Real release");
-    eaten=TRUE;check(i._RouteLetterJumpKey(&ctx1,VK_LMENU,0,&eaten,false)&&eaten&&i._novaLetterJumpAltBypass&&i._novaLetterJumpAltKey==VK_LMENU,"fresh left-Alt down replaces the stale ownership identity");
-    eaten=TRUE;check(!i._RouteLetterJumpKey(&ctx1,VK_MENU,up,&eaten,true)&&i._novaLetterJumpAltBypass,"wrong Alt release cannot clear the current ownership");
-    eaten=TRUE;check(i._RouteLetterJumpKey(&ctx1,VK_LMENU,up,&eaten,true)&&eaten&&!i._novaLetterJumpAltBypass&&i._novaLetterJumpAltKey==0,"matching Real release is eaten and clears the ownership");
+    eaten=TRUE;check(i._RouteLetterJumpKey(&ctx1,VK_MENU,up,&eaten,false)&&eaten&&i._novaModifierEdgeBypass[edgeSlot(VK_MENU,false)],"eaten Test Alt-up keeps the ownership for the Real release");
+    eaten=TRUE;check(i._RouteLetterJumpKey(&ctx1,VK_LMENU,0,&eaten,false)&&eaten&&i._novaModifierEdgeBypass[edgeSlot(VK_LMENU,false)],"fresh left-Alt down owns its own pairing slot");
+    eaten=TRUE;check(i._RouteLetterJumpKey(&ctx1,VK_MENU,up,&eaten,true)&&eaten&&i._novaModifierEdgeBypass[edgeSlot(VK_LMENU,false)],"the eaten generic Alt release is eaten but cannot clear the other side's ownership");
+    eaten=TRUE;check(i._RouteLetterJumpKey(&ctx1,VK_LMENU,up,&eaten,true)&&eaten&&!i._novaModifierEdgeBypass[edgeSlot(VK_LMENU,false)],"matching Real release is eaten and clears the ownership");
   }
   // Physical state aggregates left/right sides, rejects extras and AltGr.
   { WeaselTSF i; ITfThreadMgr t;ITfKeystrokeMgr k;setup(i,t,k);
@@ -289,7 +302,7 @@ int main(){
     i._novaLetterJumpHasFocus=FALSE;i._novaLetterJumpAborted=TRUE;i._status.composing=FALSE;
     const LPARAM up=static_cast<LPARAM>(0x80000000u);
     eaten=FALSE;check(i._RouteLetterJumpKey(&ctx1,VK_MENU,up,&eaten,false)&&eaten,"the eaten Alt release is still eaten after the composition ended");
-    eaten=FALSE;check(i._RouteLetterJumpKey(&ctx1,VK_MENU,up,&eaten,true)&&eaten&&!i._novaLetterJumpAltBypass,"the matching Real release is eaten and finishes the pairing");
+    eaten=FALSE;check(i._RouteLetterJumpKey(&ctx1,VK_MENU,up,&eaten,true)&&eaten&&!i._novaModifierEdgeBypass[edgeSlot(VK_MENU,false)],"the matching Real release is eaten and finishes the pairing");
   }
   std::puts("PASS: extracted authorization, mode selector, physical modifiers, registration refresh, dispatch, Alt bypass and preserved-key lifecycle");
 }

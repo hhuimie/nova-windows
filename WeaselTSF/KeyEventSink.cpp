@@ -6,6 +6,7 @@
 #include "ResponseParser.h"
 #include <NovaOptions.h>
 #include <NovaLetterJumpTrace.h>
+#include <NovaLetterJumpReinject.h>
 #include <resource.h>
 
 static weasel::KeyEvent prevKeyEvent;
@@ -275,28 +276,62 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
   const unsigned configured = LetterJumpConfiguredModifier();
   const unsigned physical = _LetterJumpPhysicalModifiers();
   const bool keyUp = (static_cast<ULONG_PTR>(lParam) & 0x80000000u) != 0;
-  const bool altKey = wParam == VK_MENU || wParam == VK_LMENU ||
-                      wParam == VK_RMENU;
-  if (altKey) {
-    const bool repeat = (static_cast<ULONG_PTR>(lParam) & 0x40000000u) != 0;
-    const bool sameAlt = wParam == _novaLetterJumpAltKey &&
-                         ((lParam & 0x01000000) != 0) == _novaLetterJumpAltExtended;
+  // Nova 定位修饰键边沿归属：六个 vk 全部覆盖（Ctrl/Alt 各左右两侧）。
+  // 槽位按 (vk, extended) 组合编号，每组独立配对：左 Ctrl 的 down 不会被
+  // 右 Ctrl 的 up 吃掉，反之亦然。
+  const bool modifierRepeat = (static_cast<ULONG_PTR>(lParam) & 0x40000000u) != 0;
+  const bool modifierExtended = (static_cast<ULONG_PTR>(lParam) & 0x01000000u) != 0;
+  const ULONGLONG now = GetTickCount64();
+  // Nova 合成事件护栏：补注入的按键会回到本进程的回调。它们不能再参与定位判定，
+  // 也不能再触发一次补注入（否则就是「注入 → 被吞 → 再注入」的循环）。
+  // 1 = 合成事件的 Test 阶段：原样交给应用；2 = 合成事件的 Real 阶段：Test 阶段
+  // 已经交付，吞掉以免重复投递；0 = 不是合成事件。
+  const int synthetic = _novaReinject.MatchSynthetic(
+      static_cast<unsigned>(wParam), modifierExtended, keyUp, realEvent, now);
+  if (synthetic == 1) {
+    // 应用必须收到注入的那一份；Rime 收不到（return true 短路普通路径）。
+    *pfEaten = FALSE;
+    nova::trace::Decision("synthetic_passthrough", false, false, false);
+    return true;
+  }
+  if (synthetic == 2) {
+    *pfEaten = TRUE;
+    nova::trace::Decision("synthetic_passthrough", false, false, true);
+    return true;
+  }
+  int modifierSlot = -1;
+  unsigned modifierGroup = 0;
+  switch (wParam) {
+    case VK_CONTROL: modifierSlot = 0; modifierGroup = nova::tsf::kControl; break;
+    case VK_LCONTROL: modifierSlot = 1; modifierGroup = nova::tsf::kControl; break;
+    case VK_RCONTROL: modifierSlot = 2; modifierGroup = nova::tsf::kControl; break;
+    case VK_MENU: modifierSlot = 3; modifierGroup = nova::tsf::kAlt; break;
+    case VK_LMENU: modifierSlot = 4; modifierGroup = nova::tsf::kAlt; break;
+    case VK_RMENU: modifierSlot = 5; modifierGroup = nova::tsf::kAlt; break;
+    default: break;
+  }
+  if (modifierSlot >= 0) {
+    const int slot = modifierSlot * 2 + (modifierExtended ? 1 : 0);
+    bool& bypass = _novaModifierEdgeBypass[slot];
+    bool& judged = _novaModifierEdgeJudged[slot];
+    const char* bypassDecision =
+        modifierGroup == nova::tsf::kAlt ? "alt_bypass" : "ctrl_bypass";
     if (keyUp) {
-      // The release follows the ownership of its press. An Alt down eaten by
-      // the IME always has its matching release eaten as well, even when the
-      // composition ended, the focus moved or the modifier setting changed:
-      // a lone release must never reach the application.
-      if (sameAlt && _novaLetterJumpAltBypass) {
+      // The release follows the ownership of its press. A modifier down eaten
+      // by the IME always has its matching release eaten as well, even when
+      // the composition ended, the focus moved or the modifier setting
+      // changed: a lone release must never reach the application.
+      if (bypass) {
         *pfEaten = TRUE;
         // The press is released: a later press of the same key is judged
         // again instead of inheriting this ownership.
-        _novaLetterJumpAltOwnedPending = false;
+        judged = false;
         if (realEvent) {
-          _novaLetterJumpAltBypass = false;
-          _novaLetterJumpAltKey = 0;
+          bypass = false;
+          _novaReinject.ClearOwnedEdge(static_cast<std::size_t>(slot));
         }
-        // Nova trace: the Alt edge was eaten by the IME (pfEaten=1).
-        nova::trace::Decision("alt_bypass", false, false, true);
+        // Nova trace: the modifier edge was eaten by the IME (pfEaten=1).
+        nova::trace::Decision(bypassDecision, false, false, true);
         return true;
       }
       // This press was handed to the application, so its release goes there
@@ -304,53 +339,125 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
       nova::trace::Decision("other", false, false, false);
       return false;
     }
-    if (repeat && sameAlt) {
+    if (modifierRepeat && judged) {
       // A physical repeat (bit 30) never re-decides: the press keeps its owner.
-      if (_novaLetterJumpAltBypass) {
+      if (bypass) {
         *pfEaten = TRUE;
-        nova::trace::Decision("alt_bypass", false, false, true);
+        nova::trace::Decision(bypassDecision, false, false, true);
         return true;
       }
       nova::trace::Decision("other", false, false, false);
       return false;
     }
-    if (sameAlt && _novaLetterJumpAltBypass &&
-        _novaLetterJumpAltOwnedPending) {
+    if (bypass && judged) {
       // The Real phase of a press the IME already owns: the eaten-down debt
       // is paid here, so the ownership never flips in the middle of one press
-      // and the application never sees one half of the chord.
+      // and the application never sees one half of the chord. The press is
+      // still open (judged), otherwise a new press has to be judged again.
       *pfEaten = TRUE;
-      nova::trace::Decision("alt_bypass", false, false, true);
+      nova::trace::Decision(bypassDecision, false, false, true);
       return true;
+    }
+    if (realEvent && judged) {
+      // The Real phase of a press the Test phase handed to the application:
+      // the ownership is not flipped here, otherwise the application would
+      // get the down but never the matching release.
+      nova::trace::Decision("other", false, false, false);
+      return false;
     }
     // A fresh press is judged again against the current state and settings.
-    const bool owned = (configured & nova::tsf::kAlt) &&
-                       nova::tsf::ExactLetterJumpModifier(configured, physical) &&
-                       _LetterJumpArmed();
-    _novaLetterJumpAltBypass = owned;
-    _novaLetterJumpAltKey = wParam;
-    _novaLetterJumpAltExtended = (lParam & 0x01000000) != 0;
-    _novaLetterJumpAltOwnedPending = owned;
+    // 1) this vk has to belong to the configured modifier set;
+    // 2) the physical modifier set at the press (including this key) has to
+    //    be a subset of the configured set, so Shift / Win / AltGr chords are
+    //    never taken over;
+    // 3) the IME has to be armed (candidate box up, focus, Chinese mode and
+    //    a usable keyboard).
+    const bool rightAlt =
+        wParam == VK_RMENU || (wParam == VK_MENU && modifierExtended);
+    const bool altGrChord = rightAlt && (physical & nova::tsf::kControl) != 0;
+    const unsigned physicalWithKey = physical | modifierGroup;
+    const bool owned = !altGrChord && (configured & modifierGroup) != 0 &&
+                       (physicalWithKey & ~configured) == 0 && _LetterJumpArmed();
+    judged = true;
+    bypass = owned;
     if (owned) {
-      // Armed: the Alt edge belongs to the IME only. The application never
-      // sees the down, so it cannot open a menu bar or steal an accelerator.
-      // The edge is still kept out of ascii_composer (matched letters are
-      // routed separately), so Rime never sees it as ordinary input.
+      // 记住这次被吞掉的修饰键按下（vk + extended）：补注入时原样复现同一侧。
+      _novaReinject.NoteOwnedEdge(static_cast<std::size_t>(slot),
+                                   static_cast<unsigned>(wParam),
+                                   modifierExtended);
+      // Armed: the modifier edge belongs to the IME only. The application
+      // never sees the down, so it cannot open a menu bar or steal an
+      // accelerator. The edge is still kept out of ascii_composer (matched
+      // letters are routed separately), so Rime never sees it as ordinary
+      // input.
       *pfEaten = TRUE;
-      // Nova trace: the Alt edge was eaten by the IME (pfEaten=1).
-      nova::trace::Decision("alt_bypass", true, false, true);
+      // Nova trace: the modifier edge was eaten by the IME (pfEaten=1).
+      nova::trace::Decision(bypassDecision, true, false, true);
       return true;
     }
-    // Not armed: Alt behaves exactly as before and travels the normal path.
+    // Not armed: the modifier behaves exactly as before and travels the
+    // normal path.
+    _novaReinject.ClearOwnedEdge(static_cast<std::size_t>(slot));
     nova::trace::Decision("other", false, false, false);
     return false;
   }
+  // Nova 补注入：输入法占住了修饰键边沿（应用没看到它的 down/up），而当前键
+  // 不构成定位命中 —— 应用绝不能收到裸键，必须补一条完整的快捷键。
+  const auto reinjectChord = [&](WPARAM key) -> bool {
+    if (!_novaReinject.OwnsAnyEdge())
+      return false;  // 没有被吞掉的修饰键：应用本来就拿到了完整组合
+    if (_novaReinject.HoldsKey(static_cast<unsigned>(key), modifierExtended,
+                               now)) {
+      // 同一个物理按下的第二个阶段（Test → Real）：只吞掉，不再注入一次。
+      return true;
+    }
+    const std::vector<nova::tsf::LetterJumpChordEvent> events =
+        _novaReinject.BuildChord(static_cast<unsigned>(key), modifierExtended);
+    if (events.empty())
+      return false;
+    _novaReinject.HoldKey(static_cast<unsigned>(key), modifierExtended, now);
+    _novaReinject.ExpectSent(events, now);
+    _NovaSendChord(events);
+    return true;
+  };
+  // 外来的修饰键（Shift/Win/CapsLock）输入法从不吞掉，应用照常收到它们，
+  // 不需要（也不应该）补注入。
+  const bool foreignModifier =
+      wParam == VK_SHIFT || wParam == VK_LSHIFT || wParam == VK_RSHIFT ||
+      wParam == VK_LWIN || wParam == VK_RWIN || wParam == VK_CAPITAL;
   if (wParam < 'A' || wParam > 'Z') {
+    if (keyUp) {
+      // 补注入吞掉的物理键：它的抬起也必须吞掉（应用已经收到注入的那一份）。
+      if (_novaReinject.HoldsKey(static_cast<unsigned>(wParam), modifierExtended,
+                                 now)) {
+        *pfEaten = TRUE;
+        if (realEvent)
+          _novaReinject.ReleaseHeldKey(static_cast<unsigned>(wParam),
+                                       modifierExtended);
+        nova::trace::Decision("miss_reinject", false, false, true);
+        return true;
+      }
+    } else if (!foreignModifier && reinjectChord(wParam)) {
+      // 武装状态下被吞掉修饰键 + 非字母键：整条快捷键成对放行给应用。
+      *pfEaten = TRUE;
+      nova::trace::Decision("miss_reinject", false, false, true);
+      return true;
+    }
     nova::trace::Decision("not_a_letter", false, false, false);
     return false;
   }
   const unsigned letter = static_cast<unsigned>(wParam - 'A');
   if (keyUp) {
+    // 补注入吞掉的物理键：它的抬起也必须吞掉（应用已经收到注入的那一份）。
+    if (_novaReinject.HoldsKey(static_cast<unsigned>(wParam), modifierExtended,
+                               now)) {
+      *pfEaten = TRUE;
+      if (realEvent)
+        _novaReinject.ReleaseHeldKey(static_cast<unsigned>(wParam),
+                                     modifierExtended);
+      nova::trace::Decision("miss_reinject", false, false, true);
+      return true;
+    }
     if (_novaLetterJumpDispatch.held(letter)) {
       *pfEaten = TRUE;
       if (realEvent)
@@ -390,6 +497,13 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
   }
   if (!nova::tsf::ExactLetterJumpModifier(configured, physical)) {
     if (physical & (nova::tsf::kControl | nova::tsf::kAlt)) {
+      // 修饰键被输入法吞掉了，但这个键的组合对不上（多一个 Shift/Win/AltGr）：
+      // 也不能把裸键放给应用 —— 补一条完整的快捷键。
+      if (reinjectChord(wParam)) {
+        *pfEaten = TRUE;
+        nova::trace::Decision("miss_reinject", false, false, true);
+        return true;
+      }
       *pfEaten = FALSE;  // Preserve extra Shift/Win/AltGr in the official path.
       nova::trace::Decision("letter_passthrough_nomodifier", false, false,
                             false);
@@ -401,10 +515,17 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
   // ITfKeyEventSink Test/Real is authoritative for consumption; PreserveKey is
   // an optional early callback route and may fail for host-reserved Alt chords.
   const bool authorized = _LetterJumpAuthorized(pContext);
-  const bool allowed = nova::letter_jump_scope() == 1 ||
-                       _LetterJumpLetters()[letter];
+  const bool scopeAll = nova::letter_jump_scope() == 1;
+  const bool allowed = scopeAll || _LetterJumpLetters()[letter];
   *pfEaten = authorized && allowed;
   if (!*pfEaten) {
+    // 这个键本来要进应用，而输入法吞掉了修饰键 —— 绝不能让裸字母进应用：
+    // 补一条完整的快捷键回去（scope 1 授权时字母已被吞掉，不会走到这里）。
+    if (reinjectChord(wParam)) {
+      *pfEaten = TRUE;
+      nova::trace::Decision("miss_reinject", authorized, allowed, true);
+      return true;
+    }
     nova::trace::Decision("letter_eaten_not_authorized", authorized, allowed,
                           false);
     return true;
@@ -418,6 +539,49 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
                         realEvent ? "Real" : "Test");
   nova::trace::Decision("letter_eaten_authorized", authorized, allowed, true);
   return true;
+}
+
+// Nova 补注入：把一整条快捷键送回应用。修饰键的 vk 与 extended 位和被输入法
+// 吞掉的那次按下完全一致（右 Alt = VK_RMENU + extended，左 Ctrl = VK_LCONTROL
+// 无 extended）。一批之内完成「修饰键 down → 键 down → 键 up → 修饰键 up」，
+// 绝不给应用留下按住的修饰键。
+void WeaselTSF::_NovaSendChord(
+    const std::vector<nova::tsf::LetterJumpChordEvent>& events) {
+  if (events.empty())
+    return;
+  std::vector<INPUT> inputs;
+  inputs.reserve(events.size());
+  for (const auto& event : events) {
+    INPUT input = {};
+    input.type = INPUT_KEYBOARD;
+    input.ki.wVk = static_cast<WORD>(event.vk);
+    input.ki.wScan =
+        static_cast<WORD>(MapVirtualKeyW(event.vk, MAPVK_VK_TO_VSC));
+    input.ki.dwFlags = event.extended ? KEYEVENTF_EXTENDEDKEY : 0u;
+    if (event.up)
+      input.ki.dwFlags |= KEYEVENTF_KEYUP;
+    inputs.push_back(input);
+  }
+  const UINT sent = ::SendInput(static_cast<UINT>(inputs.size()),
+                                 inputs.data(), sizeof(INPUT));
+  if (sent == inputs.size())
+    return;
+  // 部分投递（例如 UIPI 拦截）：把抬起补发出去，绝不让应用卡住修饰键。
+  std::vector<INPUT> release;
+  for (const auto& event : events) {
+    if (!event.up)
+      continue;
+    INPUT input = {};
+    input.type = INPUT_KEYBOARD;
+    input.ki.wVk = static_cast<WORD>(event.vk);
+    input.ki.wScan =
+        static_cast<WORD>(MapVirtualKeyW(event.vk, MAPVK_VK_TO_VSC));
+    input.ki.dwFlags =
+        (event.extended ? KEYEVENTF_EXTENDEDKEY : 0u) | KEYEVENTF_KEYUP;
+    release.push_back(input);
+  }
+  if (!release.empty())
+    ::SendInput(static_cast<UINT>(release.size()), release.data(), sizeof(INPUT));
 }
 
 void WeaselTSF::_RefreshLetterJumpPreservedKeys() {
@@ -661,10 +825,11 @@ void WeaselTSF::_UninitPreservedKey() {
   _novaLetterJumpDispatch.clear();
   _novaLetterJumpAppliedScope = static_cast<DWORD>(-1);
   _novaLetterJumpAppliedLetters = {};
-  _novaLetterJumpAltBypass = false;
-  _novaLetterJumpAltKey = 0;
-  _novaLetterJumpAltExtended = false;
-  _novaLetterJumpAltOwnedPending = false;
+  for (int slot = 0; slot < 12; ++slot) {
+    _novaModifierEdgeBypass[slot] = false;
+    _novaModifierEdgeJudged[slot] = false;
+  }
+  _novaReinject.Clear();
   _RefreshLetterJumpPreservedKeys();
   for (const auto& group : _novaLetterJumpOwned)
     for (bool owned : group)

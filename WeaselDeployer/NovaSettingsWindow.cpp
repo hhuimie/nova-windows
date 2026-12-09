@@ -660,7 +660,7 @@ struct LetterJumpScopeOption {
 };
 
 constexpr LetterJumpScopeOption kLetterJumpScopes[] = {
-    {0, L"当前候选可定位字母（其余放行，默认）"},
+    {0, L"当前候选可定位字母（其余整条快捷键放行，默认）"},
     {1, L"全部 A-Z（无匹配也拦截）"},
 };
 
