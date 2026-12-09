@@ -57,8 +57,23 @@ start "" "%~dp0NovaServer.exe"
     } finally { Pop-Location }
     $installer = Join-Path $archives "Nova-$Version-installer.exe"
     $info = (Get-Item -LiteralPath $installer).VersionInfo
-    if ($info.FileMajorPart -ne 1 -or $info.FileMinorPart -ne 0 -or $info.FileBuildPart -ne 5 -or $info.FilePrivatePart -ne 10) {
-        throw 'Installer does not carry the expected four-part Windows version'
+    # Derive the expected four-part version from $ViVersion instead of hardcoding
+    # it, so a version bump only has to change one place.
+    $versionParts = @($ViVersion -split '\.')
+    if ($versionParts.Count -ne 4) { throw "Expected a four-part version, got $ViVersion" }
+    $expectedParts = @(0, 0, 0, 0)
+    for ($part = 0; $part -lt 4; $part++) {
+        $parsed = 0
+        if (![int]::TryParse($versionParts[$part], [ref]$parsed)) {
+            throw "Expected a numeric four-part version, got $ViVersion"
+        }
+        $expectedParts[$part] = $parsed
+    }
+    if ($info.FileMajorPart -ne $expectedParts[0] -or
+        $info.FileMinorPart -ne $expectedParts[1] -or
+        $info.FileBuildPart -ne $expectedParts[2] -or
+        $info.FilePrivatePart -ne $expectedParts[3]) {
+        throw "Installer does not carry the expected four-part Windows version ($ViVersion)"
     }
     # Verify raw NSIS names before extraction: 7-Zip would silently rename AUX.tsv.
     $inventory = & $SevenZip l -slt $installer
