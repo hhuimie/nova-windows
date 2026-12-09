@@ -28,6 +28,7 @@ std::atomic<unsigned long long> g_hook_generation{0};
 std::atomic<unsigned> g_held_letters{0};
 
 ChordHandler g_chord_handler = nullptr;
+void* g_chord_context = nullptr;
 Snapshot g_state;
 
 // ---------------------------------------------------------------------------
@@ -219,7 +220,7 @@ LRESULT CALLBACK HookProc(int code, WPARAM wParam, LPARAM lParam) {
     else
       g_held_letters.fetch_or(bit, std::memory_order_relaxed);
     if (decision.chord && g_chord_handler != nullptr)
-      g_chord_handler(decision.index, decision.modifier);
+      g_chord_handler(g_chord_context, decision.index, decision.modifier);
   }
 
   // 吞掉:不再传给后面的钩子,应用与其它全局钩子都收不到。
@@ -228,7 +229,8 @@ LRESULT CALLBACK HookProc(int code, WPARAM wParam, LPARAM lParam) {
 
 }  // namespace
 
-void SetChordHandler(ChordHandler handler) {
+void SetChordHandler(ChordHandler handler, void* context) {
+  g_chord_context = context;
   g_chord_handler = handler;
 }
 

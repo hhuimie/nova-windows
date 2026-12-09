@@ -265,7 +265,8 @@ class WeaselTSF : public ITfTextInputProcessorEx,
     }
   };
   void _RefreshLetterJumpKeyHook();
-  static void _NovaLetterJumpChord(int letterIndex, unsigned modifierMask);
+  static void _NovaLetterJumpChord(void* context, int letterIndex,
+                                    unsigned modifierMask);
   LetterJumpHookState _novaLetterJumpHookState;
   // Nova 补注入状态机：被吞掉的修饰键边沿、等待抬起的物理键、合成事件队列。
   nova::tsf::LetterJumpReinject _novaReinject;

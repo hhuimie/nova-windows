@@ -254,21 +254,23 @@ void WeaselTSF::_RefreshLetterJumpKeyHook() {
 
 // 最高优先级模式:钩子吞掉了组合键之后,由这里驱动定位动作(与普通按键路径
 // 同一线程)。
-void WeaselTSF::_NovaLetterJumpChord(int letterIndex, unsigned modifierMask) {
+void WeaselTSF::_NovaLetterJumpChord(void* instance, int letterIndex,
+                                    unsigned modifierMask) {
   (void)modifierMask;
-  if (letterIndex < 0 || letterIndex > 25)
+  WeaselTSF* self = static_cast<WeaselTSF*>(instance);
+  if (self == nullptr || letterIndex < 0 || letterIndex > 25)
     return;
-  com_ptr<ITfContext> context = _novaLetterJumpContext;
+  com_ptr<ITfContext> context = self->_novaLetterJumpContext;
   if (!context)
     return;
   const WPARAM key = static_cast<WPARAM>('A' + letterIndex);
   const LPARAM keyInfo =
       static_cast<LPARAM>(MapVirtualKeyW(key, MAPVK_VK_TO_VSC)) << 16;
-  _fTestKeyDownPending = FALSE;
-  _fTestKeyUpPending = FALSE;
+  self->_fTestKeyDownPending = FALSE;
+  self->_fTestKeyUpPending = FALSE;
   BOOL ignored = FALSE;
-  _ProcessKeyEvent(key, keyInfo, &ignored);
-  _UpdateComposition(context, true);
+  self->_ProcessKeyEvent(key, keyInfo, &ignored);
+  self->_UpdateComposition(context, true);
 }
 
 // Nova 武装状态：输入法侧有候选框且定位可用。

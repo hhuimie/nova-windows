@@ -79,10 +79,12 @@ struct Decision {
 Decision Decide(const Event& event, const Snapshot& state, unsigned heldMask);
 
 // 组合键动作回调:在钩子判定吞掉字母按下时调用(与普通按键路径同一线程)。
-using ChordHandler = void (*)(int letterIndex, unsigned modifierMask);
+// 回调带一个不透明上下文指针:TSF 实例由注册方传入,钩子本身不持有全局状态。
+using ChordHandler = void (*)(void* context, int letterIndex,
+                              unsigned modifierMask);
 
 // 注册/注销组合键处理函数(由 TSF 层在初始化时调用)。
-void SetChordHandler(ChordHandler handler);
+void SetChordHandler(ChordHandler handler, void* context = nullptr);
 
 // 共享快照(TSF 层写,钩子读)。
 Snapshot& State();
