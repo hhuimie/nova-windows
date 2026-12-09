@@ -141,6 +141,19 @@ int main() {
     EXPECT(jump(r, 'u') && r.clicked == "1");
   }
   {
+    // 未被候选覆盖的尾巴 abc 是「块」:音节前落在块首,音节后落在块尾
+    //(引擎的音节切分会把 abc 切成 ab + c,不能停在块中间)。
+    FakeRime r;
+    r.input = "nihcabc";
+    r.props["nova_tree"] = std::string("ni") + "\t0\t4\t你\t0";
+    r.props["nova_cursor"] = "";
+    EXPECT(jump(r, 'a', 4, 4, 1) && r.props["nova_cursor"] == "4");
+    r.props["nova_cursor"] = "";
+    EXPECT(jump(r, 'a', 4, 4, 2) && r.props["nova_cursor"] == "7");
+    r.props["nova_cursor"] = "";
+    EXPECT(jump(r, 'c', 4, 4, 2) && r.props["nova_cursor"] == "7");
+  }
+  {
     FakeRime r;
     EXPECT(jump(r, 'n', 8, 8) && r.props["nova_cursor"] == "1");
     EXPECT(jump(r, 'n', 8 | 2, 8) &&

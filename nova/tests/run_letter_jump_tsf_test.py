@@ -138,8 +138,10 @@ int main(){
   check(factorySets.any==expectedAny&&factorySets.initials==expectedInitials,
         "production factory maps wwufme to any=wufme and initials=wum");
   const auto pendingSets=xiaoheCandidates(true);
-  check(!pendingSets.any['b'-'a']&&!pendingSets.initials['b'-'a'],
-        "pending b outside tree is in neither candidate set");
+  // 未完成的一键音节(末尾的 b)没有候选行,但引擎照样给它算落点 —— 所以它可定位,
+  // 与接管范围无关。
+  check(pendingSets.initials['b'-'a'],
+        "a pending one-key syllable is locatable like any other syllable");
   // The same production candidate factory feeds each callback order and mode.
   for(unsigned mod=1;mod<=3;++mod)for(unsigned mode: {0u,1u,2u})for(unsigned key: {'F','E'})for(unsigned order: {0u,1u,2u}){
     configuredModifier=mod;configuredScope=0;configuredMode=mode;
@@ -162,7 +164,7 @@ int main(){
       hostDown(gated,ctx,'W',down(0x11),false);check(gated.appKeys==1&&gated.m_client.calls==0,"all modifiers leave unauthorized or disabled candidate chords to app");
     }
     WeaselTSF miss;miss.physicalModifiers=mod;miss._novaLetterJumpCandidates=xiaoheCandidates();hostDown(miss,ctx,'Z',down(0x2c),false);check(miss.appKeys==1&&miss.m_client.calls==0,"all modifiers forward scope0 miss without engine");
-    WeaselTSF pending;pending.physicalModifiers=mod;pending._novaLetterJumpCandidates=xiaoheCandidates(true);hostDown(pending,ctx,'B',down(0x30),false);check(pending.appKeys==1&&pending.m_client.calls==0,"all modifiers forward noncandidate pending b");
+    WeaselTSF pending;pending.physicalModifiers=mod;pending._novaLetterJumpCandidates=xiaoheCandidates(true);hostDown(pending,ctx,'B',down(0x30),false);check(pending.appKeys==0&&pending.m_client.calls==1,"all modifiers locate the pending one-key syllable b");
     configuredScope=1;WeaselTSF noop;noop.physicalModifiers=mod;noop._novaLetterJumpCandidates=xiaoheCandidates();hostDown(noop,ctx,'Z',down(0x2c),true);check(noop.appKeys==0&&noop.m_client.calls==0,"all modifiers scope1 miss consumes with zero engine");
   }
   configuredModifier=1;configuredScope=0;configuredMode=1;
@@ -177,8 +179,8 @@ int main(){
   configuredMode=0;hostDown(modeSwitch,ctx,'E',down(0x12),true);check(modeSwitch.appKeys==2&&modeSwitch.m_client.calls==2,"mode0 e takes effect without another edit");
   for(unsigned mode: {0u,1u,2u}){
     configuredMode=mode;configuredScope=0;WeaselTSF pending;pending.physicalModifiers=1;pending._novaLetterJumpCandidates=xiaoheCandidates(true);
-    hostDown(pending,ctx,'B',down(0x30),false);check(pending.appKeys==1&&pending.m_client.calls==0,"pending b outside candidate tree passes in every mode");
-    configuredScope=1;WeaselTSF missing;missing.physicalModifiers=1;missing._novaLetterJumpCandidates=xiaoheCandidates(true);hostDown(missing,ctx,'B',down(0x30),true);check(missing.appKeys==0&&missing.m_client.calls==0,"scope1 missing pending b is no-op with zero engine");
+    hostDown(pending,ctx,'B',down(0x30),false);check(pending.appKeys==0&&pending.m_client.calls==1,"pending one-key syllable b locates in every mode");
+    configuredScope=1;WeaselTSF missing;missing.physicalModifiers=1;missing._novaLetterJumpCandidates=xiaoheCandidates(true);hostDown(missing,ctx,'B',down(0x30),true);check(missing.appKeys==0&&missing.m_client.calls==1,"scope1 still locates the pending one-key syllable");
   }
   configuredModifier=1;configuredScope=0;configuredMode=1;
   // Current Xiaohe raw wwufme -> internal wzufme exposes only w/u/m.
@@ -539,7 +541,7 @@ def main():
         assert "LetterJumpCandidateLetters" in policy and "LetterJumpDispatch" in policy
         assert "mode0 scope0 f/e eaten exactly once with zero app" in code
         assert "mode change after Test preserves Preserved debt without dispatch" in code
-        assert "pending b outside candidate tree passes in every mode" in code
+        assert "pending one-key syllable b locates in every mode" in code
         assert "_novaLetterJumpRaw" not in code and "_novaLetterJumpLetters" not in code
         assert "const std::array<bool, 26>& WeaselTSF::_LetterJumpLetters() const" in code
         assert all(token in code for token in ("Preserved/Test/Real single dispatch", "T/R/P", "scope one miss"))

@@ -117,6 +117,44 @@ bool HandleLetterJump(Api* api,
       if (raw[at] == keycode)
         targets.push_back({at + 1, 0});
   } else {
+    // 没被任何候选覆盖的连续输入段 = 「块」(例如识别不出音节的 abc)。引擎的音节
+    // 切分会把这种块切成多个假音节(ab + c),所以「音节后」的落点必须延到块尾,
+    // 否则光标会停在块中间。候选区间来自 nova_tree 的每行 [from,to)。
+    std::vector<bool> covered(input.size(), false);
+    bool haveRows = false;
+    for (size_t line = 0; line < tree.size();) {
+      const size_t nl = tree.find('\n', line);
+      std::string_view row(tree.data() + line,
+                           (nl == std::string::npos ? tree.size() : nl) - line);
+      line = nl == std::string::npos ? tree.size() : nl + 1;
+      if (!row.empty() && row.back() == '\r')
+        row.remove_suffix(1);
+      if (row.empty())
+        break;
+      const size_t t1 = row.find('\t');
+      const size_t t2 = t1 == std::string_view::npos ? t1 : row.find('\t', t1 + 1);
+      const size_t t3 = t2 == std::string_view::npos ? t2 : row.find('\t', t2 + 1);
+      const size_t t4 = t3 == std::string_view::npos ? t3 : row.find('\t', t3 + 1);
+      if (t1 == std::string_view::npos || t2 == std::string_view::npos ||
+          t3 == std::string_view::npos || t4 == std::string_view::npos)
+        continue;
+      size_t from = 0, to = 0;
+      if (!LetterJumpPosition(row.substr(t1 + 1, t2 - t1 - 1), input.size(), from) ||
+          !LetterJumpPosition(row.substr(t2 + 1, t3 - t2 - 1), input.size(), to) ||
+          from > to)
+        continue;
+      haveRows = true;
+      for (size_t at = from; at < to && at < covered.size(); ++at)
+        covered[at] = true;
+    }
+    auto blockEnd = [&](size_t at) {
+      if (!haveRows || at >= covered.size() || covered[at])
+        return at;
+      size_t end = at;
+      while (end < input.size() && !covered[end])
+        ++end;
+      return end;
+    };
     // Same encoded syllables as nova_tree_keys.syllable_ranges: two keys,
     // optional uppercase auxiliary codes, or a one-key unfinished syllable.
     for (size_t begin = 0; begin < input.size();) {
@@ -132,14 +170,17 @@ bool HandleLetterJump(Api* api,
              ++n)
           ++end;
       }
-      const size_t raw_end = mapped ? map[end] : end;
+      // 「音节后」落在块尾,不是假音节的边界。
+      const size_t code_end =
+          (mode == 2 && haveRows && !covered[begin]) ? blockEnd(begin) : end;
+      const size_t raw_end = mapped ? map[code_end] : code_end;
       size_t initial = mapped ? map[begin] : begin;
       // A full-pinyin apostrophe occupies raw text, but no internal code.
       while (initial < raw_end && raw[initial] == 0x27)
         ++initial;
       if (initial < raw_end && raw[initial] == keycode)
         targets.push_back(
-            {mode == 1 ? initial : raw_end, mode == 1 ? begin : end});
+            {mode == 1 ? initial : raw_end, mode == 1 ? begin : code_end});
       begin = end;
     }
   }
