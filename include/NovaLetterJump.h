@@ -143,6 +143,11 @@ bool HandleLetterJump(Api* api,
           !LetterJumpPosition(row.substr(t2 + 1, t3 - t2 - 1), input.size(), to) ||
           from > to)
         continue;
+      // 带 t 标志的行是「原样文字」占位(例如 abc → abk),它自己就是块,
+      // 不能算作"已被候选覆盖",否则块会被切碎。
+      const bool literalRow = row.substr(0, t1).find('t') != std::string_view::npos;
+      if (literalRow)
+        continue;
       haveRows = true;
       for (size_t at = from; at < to && at < covered.size(); ++at)
         covered[at] = true;
@@ -170,9 +175,15 @@ bool HandleLetterJump(Api* api,
              ++n)
           ++end;
       }
-      // 「音节后」落在块尾,不是假音节的边界。
-      const size_t code_end =
-          (mode == 2 && haveRows && !covered[begin]) ? blockEnd(begin) : end;
+      // 块内只有**首字母**可定位,落点取块首(音节前)或块尾(音节后);
+      // 块里后续的字母不再命中(它们不是块的入口)。
+      const bool inBlock = haveRows && begin < covered.size() && !covered[begin];
+      if (inBlock && begin != 0 && !covered[begin - 1]) {
+        // 不是块首的那个音节:跳过,不给目标。
+        begin = end;
+        continue;
+      }
+      const size_t code_end = (mode == 2 && inBlock) ? blockEnd(begin) : end;
       const size_t raw_end = mapped ? map[code_end] : code_end;
       size_t initial = mapped ? map[begin] : begin;
       // A full-pinyin apostrophe occupies raw text, but no internal code.
@@ -181,6 +192,7 @@ bool HandleLetterJump(Api* api,
       if (initial < raw_end && raw[initial] == keycode)
         targets.push_back(
             {mode == 1 ? initial : raw_end, mode == 1 ? begin : code_end});
+      // 块的第一个音节已经处理完:块内其余字母由上面的 continue 跳过。
       begin = end;
     }
   }

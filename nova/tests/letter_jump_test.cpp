@@ -141,17 +141,28 @@ int main() {
     EXPECT(jump(r, 'u') && r.clicked == "1");
   }
   {
-    // 未被候选覆盖的尾巴 abc 是「块」:音节前落在块首,音节后落在块尾
-    //(引擎的音节切分会把 abc 切成 ab + c,不能停在块中间)。
+    // 真机 nihcabc 的树:真候选覆盖 [0,4),字面量行(标志位带 t)占住 [4,7)。
+    // 字面量行不覆盖,它自己就是「块」;块内只有首字母可定位,
+    // 音节前落在块首,音节后落在块尾(不能在假音节 ab 之后停住)。
     FakeRime r;
-    r.input = "nihcabc";
-    r.props["nova_tree"] = std::string("ni") + "\t0\t4\t你\t0";
+    r.input = "nihkabk";
+    r.props["nova_qp_raw"] = "nihcabc";
+    r.props["nova_qp_map"] = "0,0,2,2,4,5,5,7";
+    r.props["nova_tree"] = std::string("0sa0") + "\t0\t4\tnihk\t你好" + "\n" +
+                           std::string("0tua0") + "\t4\t7\tabk\tabk";
     r.props["nova_cursor"] = "";
-    EXPECT(jump(r, 'a', 4, 4, 1) && r.props["nova_cursor"] == "4");
+    EXPECT(jump(r, 'a', 4, 4, 1) && r.clicked == "4");
     r.props["nova_cursor"] = "";
-    EXPECT(jump(r, 'a', 4, 4, 2) && r.props["nova_cursor"] == "7");
+    EXPECT(jump(r, 'a', 4, 4, 2) && r.clicked == "7");
+    // 块内非首字母:不移动(nova_cursor 与点击都保持不变)。
+    r.props["nova_qp_click"] = "";
     r.props["nova_cursor"] = "";
-    EXPECT(jump(r, 'c', 4, 4, 2) && r.props["nova_cursor"] == "7");
+    r.clicked.clear();
+    EXPECT(jump(r, 'b', 4, 4, 2) && r.clicked.empty() &&
+           r.props["nova_cursor"] == "");
+    r.clicked.clear();
+    EXPECT(jump(r, 'c', 4, 4, 1) && r.clicked.empty() &&
+           r.props["nova_cursor"] == "");
   }
   {
     FakeRime r;
