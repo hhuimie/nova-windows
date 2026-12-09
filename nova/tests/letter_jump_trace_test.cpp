@@ -103,6 +103,9 @@ static DWORD configuredOption = 4;  // 4=Ctrl, 8=Alt, 12=Ctrl+Alt
 static DWORD configuredScope = 0;   // 0=只有候选首字母, 1=全部 A-Z
 
 namespace nova {
+namespace keyhook {
+inline void OnModifierPressed() {}
+}  // namespace keyhook
 inline DWORD letter_jump_modifier() { return configuredOption; }
 inline DWORD letter_jump_scope() { return configuredScope; }
 inline DWORD letter_jump_mode() { return 1; }

@@ -27,9 +27,6 @@ std::atomic<unsigned long long> g_hook_generation{0};
 // 已经被吞掉、等待配对抬起的字母位图。
 std::atomic<unsigned> g_held_letters{0};
 
-// 已经被吞掉按下边的修饰键位图(kCtrl / kAlt 各一位)。
-std::atomic<unsigned> g_held_modifiers{0};
-
 ChordHandler g_chord_handler = nullptr;
 Snapshot g_state;
 
@@ -131,23 +128,12 @@ Decision Decide(const Event& event, const Snapshot& state, unsigned heldMask) {
 
   const unsigned configured = state.configured.load(std::memory_order_relaxed);
 
-  // 修饰键边沿:只吞「配置里的那个修饰键」,而且物理集合必须是配置集合的子集
-  // (多按 Shift / Win / AltGr 一律放行)。
-  if (IsModifierVk(event.vk)) {
-    const unsigned group = ModifierGroupOf(event.vk);
-    if (group == kNone || (configured & group) == 0)
-      return decision;  // 不是配置的修饰键 → 放行
-    if (group == kAlt && IsRightAlt(event.vk, event.extended) &&
-        (event.physical & kCtrl) != 0)
-      return decision;  // AltGr → 放行
-    const unsigned withKey = event.physical | group;
-    if ((withKey & ~configured) != 0)
-      return decision;  // 多了别的修饰键 → 放行
-    decision.swallow = true;
-    decision.modifier = group;
-    decision.release = event.keyUp;
+  // 修饰键边沿**不由钩子处理**:武装状态下 TSF 层已经吞掉了配置修饰键的
+  // down/up(应用看不到 Alt,不会弹菜单栏)。钩子如果再吞抬起,TSF 层那边
+  // 「我吞了 down」的闩锁就会悬空,下一次按同一修饰键会被误判成同一次按下的
+  // 延续。这里一律放行,交给 TSF 层。
+  if (IsModifierVk(event.vk))
     return decision;
-  }
 
   // 字母键
   if (event.vk >= 'A' && event.vk <= 'Z') {
@@ -223,12 +209,6 @@ LRESULT CALLBACK HookProc(int code, WPARAM wParam, LPARAM lParam) {
       g_held_letters.fetch_or(bit, std::memory_order_relaxed);
     if (decision.chord && g_chord_handler != nullptr)
       g_chord_handler(decision.index, decision.modifier);
-  } else if (decision.modifier != kNone) {
-    const unsigned bit = decision.modifier & (kCtrl | kAlt);
-    if (decision.release)
-      g_held_modifiers.fetch_and(~bit, std::memory_order_relaxed);
-    else
-      g_held_modifiers.fetch_or(bit, std::memory_order_relaxed);
   }
 
   // 吞掉:不再传给后面的钩子,应用与其它全局钩子都收不到。
@@ -269,7 +249,6 @@ void Uninstall() {
   if (hook != nullptr)
     UnhookWindowsHookEx(hook);
   g_held_letters.store(0, std::memory_order_relaxed);
-  g_held_modifiers.store(0, std::memory_order_relaxed);
 }
 
 void Rearm() {
@@ -299,10 +278,22 @@ void UpdateArmed(bool armed, unsigned configuredModifier, unsigned scope,
   g_state.scope.store(scope, std::memory_order_relaxed);
   g_state.candidateMask.store(candidateMask, std::memory_order_relaxed);
   g_state.armed.store(armed, std::memory_order_relaxed);
-  if (armed)
-    Install();
-  else
+  // 组字结束 / 失焦 → 立刻拆掉钩子,系统上不留 Nova 的全局钩子。
+  // 装钩子不在这里:由 OnModifierPressed() 在真正按下修饰键时装(见头文件说明)。
+  if (!armed)
     Uninstall();
+}
+
+void OnModifierPressed() {
+  if (!PriorityEnabled())
+    return;
+  if (g_hook.load(std::memory_order_relaxed) == nullptr) {
+    // 第一次:此刻装上的钩子就是最新安装的,天然排在更早的全局钩子之前。
+    Install();
+    return;
+  }
+  // 已经有:重新装一次抢回顺序(别的全局钩子可能刚刚重装过)。
+  Rearm();
 }
 
 }  // namespace keyhook

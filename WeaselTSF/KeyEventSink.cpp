@@ -435,6 +435,9 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
       // accelerator. The edge is still kept out of ascii_composer (matched
       // letters are routed separately), so Rime never sees it as ordinary
       // input.
+      // Nova 最高优先级模式:就在这一刻装上低层钩子 —— 装上的瞬间它是最新安装的,
+      // 天然排在别的全局钩子之前,紧跟的那个字母键会先被我们拿到。
+      nova::keyhook::OnModifierPressed();
       *pfEaten = TRUE;
       // Nova trace: the modifier edge was eaten by the IME (pfEaten=1).
       nova::trace::Decision(bypassDecision, true, false, true);

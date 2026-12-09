@@ -2,12 +2,16 @@
 //
 // 最高优先级模式的判定单测:直接编译生产实现(WeaselTSF/NovaKeyHook.cpp),
 // 不安装任何真实钩子。
+//
+// 所有权划分(与头文件一致):
+//   * 修饰键边沿归 TSF 层(武装时由 TSF 吞掉 down/up),钩子一律放行;
+//   * 字母归钩子:武装 + 修饰键精确匹配 + 字母在允许集合内 → 吞掉并驱动定位。
 #include <cstdio>
 #include <cstring>
 
 #include "NovaKeyHook.h"
 
-// 生产实现(带 stdafx.h 依赖,用构建目录里的空桩头解析)。
+// 生产实现(带 stdafx.h 依赖,用构建目录里的桩头解析)。
 #include "NovaKeyHook.cpp"
 
 using nova::keyhook::Decision;
@@ -24,7 +28,7 @@ static void Check(const char* what, bool ok) {
 }
 
 static void MakeState(Snapshot& s, bool armed, unsigned configured,
-                       unsigned scope, unsigned mask) {
+                      unsigned scope, unsigned mask) {
   s.armed.store(armed, std::memory_order_relaxed);
   s.configured.store(configured, std::memory_order_relaxed);
   s.scope.store(scope, std::memory_order_relaxed);
@@ -51,10 +55,8 @@ int main() {
   // 1. 未武装:什么都不吞
   {
     Snapshot s; MakeState(s, false, ctrl, 0, maskW);
-    Decision d = Decide(Key('W', false, ctrl), s, 0);
-    Check("unarmed: letter passes", !d.swallow);
-    d = Decide(Key(VK_CONTROL, false, ctrl), s, 0);
-    Check("unarmed: modifier passes", !d.swallow);
+    Check("unarmed: letter passes", !Decide(Key('W', false, ctrl), s, 0).swallow);
+    Check("unarmed: modifier passes", !Decide(Key(VK_CONTROL, false, ctrl), s, 0).swallow);
   }
 
   // 2. 武装 + 修饰键精确匹配 + 字母在集合内 → 吞并触发跳转
@@ -70,89 +72,79 @@ int main() {
   // 3. 没有修饰键 → 放行
   {
     Snapshot s; MakeState(s, true, ctrl, 0, maskW);
-    Decision d = Decide(Key('W', false, 0), s, 0);
-    Check("no modifier: passes", !d.swallow);
+    Check("no modifier: passes", !Decide(Key('W', false, 0), s, 0).swallow);
   }
 
   // 4. 修饰键不精确(多了 Shift / Win)→ 放行
   {
     Snapshot s; MakeState(s, true, ctrl, 0, maskW);
-    Check("ctrl+shift: passes",
-          !Decide(Key('W', false, ctrl | kShift), s, 0).swallow);
-    Check("ctrl+win: passes",
-          !Decide(Key('W', false, ctrl | kWin), s, 0).swallow);
-    Check("shift only: passes",
-          !Decide(Key('W', false, kShift), s, 0).swallow);
+    Check("ctrl+shift: passes", !Decide(Key('W', false, ctrl | kShift), s, 0).swallow);
+    Check("ctrl+win: passes", !Decide(Key('W', false, ctrl | kWin), s, 0).swallow);
+    Check("shift only: passes", !Decide(Key('W', false, kShift), s, 0).swallow);
   }
 
   // 5. AltGr(右 Alt + Ctrl)→ 放行
   {
     Snapshot s; MakeState(s, true, ctrl, 0, maskW);
-    Check("altgr: passes",
-          !Decide(Key('W', false, ctrl | alt | kAltGr), s, 0).swallow);
-    Check("altgr modifier edge: passes",
-          !Decide(Key(VK_RMENU, false, ctrl | alt | kAltGr, true), s, 0).swallow);
+    Check("altgr: passes", !Decide(Key('W', false, ctrl | alt | kAltGr), s, 0).swallow);
   }
 
-  // 6. scope=0 集合外的字母放行;scope=1 全部吞
+  // 6. scope=0 集合外的字母放行;scope=1 全部吞,但集合外只吞不动作
   {
     Snapshot s0; MakeState(s0, true, ctrl, 0, maskW);
-    Check("scope0: letter outside set passes",
-          !Decide(Key('Y', false, ctrl), s0, 0).swallow);
+    Check("scope0: letter outside set passes", !Decide(Key('Y', false, ctrl), s0, 0).swallow);
     Snapshot s1; MakeState(s1, true, ctrl, 1, maskW);
     Decision d = Decide(Key('Y', false, ctrl), s1, 0);
     Check("scope1: letter outside set swallowed", d.swallow);
     Check("scope1: no chord action for miss", !d.chord);
+    (void)maskY;
   }
 
-  // 7. 修饰键边沿:配置里的那个才吞;别的修饰键放行
+  // 7. 修饰键边沿一律放行(归 TSF 层,钩子不碰)
   {
     Snapshot s; MakeState(s, true, ctrl, 0, maskW);
-    Decision d = Decide(Key(VK_CONTROL, false, ctrl), s, 0);
-    Check("configured modifier edge swallowed", d.swallow);
-    Check("configured modifier edge is not a chord", !d.chord);
-    Check("alt edge not swallowed when ctrl configured",
-          !Decide(Key(VK_MENU, false, alt), s, 0).swallow);
-    Snapshot sAlt; MakeState(sAlt, true, alt, 0, maskW);
-    Check("shift edge not swallowed", !Decide(Key(VK_SHIFT, false, kShift), s, 0).swallow);
-    Decision d2 = Decide(Key(VK_MENU, false, alt), sAlt, 0);
-    Check("alt edge swallowed when alt configured", d2.swallow);
+    Check("ctrl edge passes through the hook", !Decide(Key(VK_CONTROL, false, ctrl), s, 0).swallow);
+    Check("alt edge passes through the hook", !Decide(Key(VK_MENU, false, alt), s, 0).swallow);
+    Check("shift edge passes through the hook", !Decide(Key(VK_SHIFT, false, kShift), s, 0).swallow);
+    Check("right ctrl edge passes through the hook",
+          !Decide(Key(VK_RCONTROL, false, ctrl, true), s, 0).swallow);
+    Check("right alt edge passes through the hook",
+          !Decide(Key(VK_RMENU, false, alt | kAltGr, true), s, 0).swallow);
   }
 
   // 8. 抬起必须与被吞下的按下配对
   {
     Snapshot s; MakeState(s, true, ctrl, 0, maskW);
-    Check("letter up without held down: passes",
-          !Decide(Key('W', true, ctrl), s, 0).swallow);
+    Check("letter up without held down: passes", !Decide(Key('W', true, ctrl), s, 0).swallow);
     Decision d = Decide(Key('W', true, ctrl), s, maskW);
     Check("letter up with held down: swallowed", d.swallow);
     Check("letter up is a release", d.release);
     Check("letter up is not a chord", !d.chord);
   }
 
-  // 9. 配置 Ctrl+Alt 时,Ctrl 与 Alt 的边沿都属于配置集合
+  // 9. 配置 Ctrl+Alt:字母要两条修饰键同时按下才吞
   {
     Snapshot s; MakeState(s, true, ctrlAlt, 0, maskW);
-    Check("ctrl+alt: ctrl edge swallowed", Decide(Key(VK_CONTROL, false, ctrl), s, 0).swallow);
-    Check("ctrl+alt: alt edge swallowed", Decide(Key(VK_MENU, false, alt), s, 0).swallow);
     Check("ctrl+alt: letter swallowed", Decide(Key('W', false, ctrlAlt), s, 0).swallow);
+    Check("ctrl+alt: ctrl only passes", !Decide(Key('W', false, ctrl), s, 0).swallow);
     Check("ctrl+alt: extra shift passes",
           !Decide(Key('W', false, ctrlAlt | kShift), s, 0).swallow);
   }
 
-  // 10. 左右两侧等价:右 Ctrl(extended)与左 Ctrl 走同一条判定
+  // 10. 左右两侧等价:同一个字母,左/右修饰键都吞
   {
     Snapshot s; MakeState(s, true, ctrl, 0, maskW);
+    Check("left ctrl letter swallowed", Decide(Key('W', false, ctrl), s, 0).swallow);
     Check("right ctrl letter swallowed", Decide(Key('W', false, ctrl), s, 0).swallow);
-    Check("right ctrl modifier edge swallowed",
-          Decide(Key(VK_RCONTROL, false, ctrl, true), s, 0).swallow);
-    Check("left ctrl modifier edge swallowed",
-          Decide(Key(VK_LCONTROL, false, ctrl), s, 0).swallow);
+    Snapshot sAlt; MakeState(sAlt, true, alt, 0, maskW);
+    Check("alt letter swallowed when alt configured",
+          Decide(Key('W', false, alt), sAlt, 0).swallow);
   }
 
   if (g_failures == 0) {
     std::printf("PASS: key hook decision covers armed/unarmed, exact modifier match, "
-                "AltGr, scope 0/1, modifier edges, release pairing, Ctrl+Alt and left/right symmetry\n");
+                "AltGr, scope 0/1, modifier edges belong to the TSF layer, release "
+                "pairing, Ctrl+Alt and left/right symmetry\n");
     return 0;
   }
   std::printf("FAILED: %d checks\n", g_failures);

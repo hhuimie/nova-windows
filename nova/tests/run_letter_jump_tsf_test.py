@@ -29,7 +29,7 @@ struct NovaTraceAlwaysOffInstall {
 } nova_trace_always_off_install;
 // @POLICY@
 static unsigned configuredModifier=1, configuredScope=0, configuredMode=1;
-namespace nova { static unsigned letter_jump_scope(){return configuredScope;} static unsigned letter_jump_mode(){return configuredMode;} }
+namespace nova { static unsigned letter_jump_scope(){return configuredScope;} static unsigned letter_jump_mode(){return configuredMode;} namespace keyhook { static void OnModifierPressed(){} } }
 static unsigned LetterJumpConfiguredModifier(){return configuredModifier==0?0u:configuredModifier==1?1u:configuredModifier==2?2u:3u;}
 namespace weasel {
 struct KeyEvent { unsigned key, mask; KeyEvent(unsigned k,unsigned m):key(k),mask(m){} };
