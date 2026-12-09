@@ -168,6 +168,12 @@ const char kLegacyOrder[] = "3xfwFDcsmtvWb";
 // bitmap and the path geometry are never released at all - that is the
 // outstanding D2D object the debug layer reports.
 void ReleaseInOrder(Objects& o, const char* order) {
+  // Mirror WeaselUI/d2d.cpp ReleaseDeviceDependentObjects(): the device
+  // context must let go of its render target before the target dies. The
+  // production code does exactly this before it releases anything; without
+  // it the context keeps a target whose bitmap is already gone.
+  if (o.dc)
+    o.dc->SetTarget(nullptr);
   for (const char* p = order; *p; ++p) {
     if (*p == ' ') continue;
     ReleaseOne(o, *p);

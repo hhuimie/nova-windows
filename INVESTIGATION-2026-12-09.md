@@ -198,7 +198,18 @@
 
 【协作事故】首个负责边沿泛化的代理运行约 70 分钟无任何产出、且三条消息未回，按用户要求先消息重启数次后换代理重做（`generalize-modifier-edge` → `modifier-edge-v2`），后者按规格完成。
 
-## 12. 本轮遗留与下一会话入口
+
+## 13. 追加：D2D 全对象图判定的未决项（CI 第一次跑出来的）
+
+CI run 48278485743 在新增的 D2D 回归步骤上失败，暴露了一个**未决项**（不是打包或编译问题）：
+
+- 在 GitHub 的 windows-2022 runner 上 D3D/D2D 栈是可用的（`control factory+device+context` 退出码 0），因此**完整候选窗体对象图**被真正判定；结果：**修复后的释放顺序仍然触发调试层断点**（`0x80000003`），而“无 device context”的那一对是干净的（修复后 0 / 修复前断点）。
+- 排查结果之一：harness 的“修复后顺序”**与生产代码不完全一致** —— 生产代码 `ReleaseDeviceDependentObjects()` 会先 `dc->SetTarget(nullptr)` 再释放，harness 原来没做 → 已补上（harness 现在忠实镜像生产代码）。
+- 排查结果之二（子代理 I 实测更正）：调试层断点的真实触发条件是**进程退出时仍有 outstanding 的 D2D 对象**或 **D2D API 调用失败**；单纯父子释放顺序不触发。因此修复重点是消除 outstanding 对象。
+- **仍未判定**：完整对象图里究竟还有哪个对象被算作 outstanding。harness 的对象图只是**近似**（它保留了未释放的 D3D immediate context、创建了没有活动 composition target 的 composition device），所以这里的断点**不能直接等同于生产代码有泄漏**。
+- 处置：CI 保留**确定性门禁**（源码契约检查 + 无 device context 那一对：修复后必须干净退出、修复前必须被断点），**完整对象图判定改为 WARN 不再卡构建**，并在报告里留档为待专项取证项（需要 PDB 符号与专项会话）。
+- **对用户的实际影响有限且方向明确**：出货构建把调试级别固定为 `D2D1_DEBUG_LEVEL_NONE`，调试层**根本不会被载入宿主进程**（子代理 F 探针实测 `d2d1debug3.dll` 不被加载）→ **“宿主被 DebugBreak 打死”这条机制在出货版本上不可能发生**。未决的是“是否还有残留泄漏”，不影响宿主稳定性。
+## 14. 本轮遗留与下一会话入口
 
 - 本报告与全部产物**均未提交**（工作树：`M HANDOFF-LOCATOR-TAKEOVER.md`、`M LETTER-LOCATOR-PATCH.md`、`?? HANDOFF-LOCATOR-HOST-FAILURE.md`、`?? INVESTIGATION-2026-12-09.md`、两个未跟踪 output 目录）。
 - 真实宿主验收状态：**仍未通过**。
