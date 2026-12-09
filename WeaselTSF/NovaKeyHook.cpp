@@ -95,9 +95,20 @@ unsigned PhysicalModifiers() {
   return modifiers;
 }
 
+// 这两个常量在部分 SDK/目标版本组合下不会自动暴露(取决于 _WIN32_WINNT),
+// 它们是稳定的 ABI 值,这里兜底定义,避免测试构建与 SDK 版本不一致时编译失败。
+#ifndef KEY_WOW64_64KEY
+#define KEY_WOW64_64KEY 0x0100
+#endif
+#ifndef KEY_WOW64_32KEY
+#define KEY_WOW64_32KEY 0x0200
+#endif
+
 // 开关:HKCU\Software\Nova\NovaLetterJumpPriority = 1 才启用。
 bool PriorityEnabled() {
-  for (REGSAM view : {KEY_WOW64_64KEY, KEY_WOW64_32KEY}) {
+  const DWORD views[2] = {KEY_WOW64_64KEY, KEY_WOW64_32KEY};
+  for (int i = 0; i < 2; ++i) {
+    const DWORD view = views[i];
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Nova", 0,
                       KEY_QUERY_VALUE | view, &key) != ERROR_SUCCESS)
