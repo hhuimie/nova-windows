@@ -104,7 +104,15 @@ static DWORD configuredScope = 0;   // 0=只有候选首字母, 1=全部 A-Z
 
 namespace nova {
 namespace keyhook {
-inline void OnModifierPressed() {}
+  inline unsigned OwnedEdgeMask() { return 0; }
+  inline unsigned OwnedEdgeVk() { return 0; }
+  inline bool OwnedEdgeExtended() { return false; }
+  inline void OnModifierPressed(unsigned) {}
+  inline void UpdateArmed(bool, unsigned, unsigned, unsigned) {}
+  inline void SetJumpWindow(void*) {}
+  inline bool Start() { return true; }
+  inline void Stop() {}
+  constexpr unsigned kJumpMessage = 0x8000 + 0x51;
 }  // namespace keyhook
 inline DWORD letter_jump_modifier() { return configuredOption; }
 inline DWORD letter_jump_scope() { return configuredScope; }
@@ -182,6 +190,7 @@ class WeaselTSF {
   };
   LetterJumpHookState _novaLetterJumpHookState;
   void _RefreshLetterJumpKeyHook(){}
+  void _NovaNoteHookOwnedEdge(){}
 };
 
 // @PRODUCTION_METHODS@

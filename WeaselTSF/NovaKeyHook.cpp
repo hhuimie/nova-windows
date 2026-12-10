@@ -1,68 +1,60 @@
-// NovaKeyHook.cpp
-//
-// 最高优先级模式的实现。设计约束见 include/NovaKeyHook.h。
-//
-// 关键点:
-//   * 钩子只在「有候选框」的窗口期存在;
-//   * 回调里只读原子快照 + 纯判定,不写文件、不写日志;
-//   * 任何异常一律放行(fail open);
-//   * 组合键动作交给宿主线程注册的回调处理(与普通按键路径同一线程)。
 #include "stdafx.h"
 
-// 钩子路径的键不会进入应用队列,TSF 层的 trace 看不到它们 —— 不在这里记,
-// 这条路在日志里就是完全不可见的(实测踩过)。
+#include <NovaKeyHook.h>
+
+// 最高优先级模式的低层键盘钩子(最终形态)。
 //
-// 代价:被吞掉的组合键会在回调里写一行日志(几十微秒,只发生在真正接管的键上,
-// 普通打字不写)。宿主卡死时系统仍会按 LowLevelHooksTimeout 自动摘钩子,不会挂住输入。
-#include <NovaLetterJumpTrace.h>
-
-#include "NovaKeyHook.h"
-
-#include <cstdint>
+// 目标:把「修饰键 + 字母」整条组合键在别的全局热键之前抢过来,应用和其它全局
+// 钩子都收不到。
+//
+// 三个要点(缺一个就会被 AutoHotkey 之类的程序抢走):
+//   1. 钩子装在专用线程上,并且由这个线程抽消息 —— 低层钩子的回调在安装它的线程
+//      上执行,不抽消息就等于装了个不会回调的钩子。
+//   2. 修饰键边沿也由钩子吞掉 —— 对方(AHK)在条件热键的条件变化时会重装自己的
+//      键盘钩子从而排到链首;我们吞掉修饰键,对方就看不到这个修饰键,条件不会变,
+//      也就不会重装,我们就永久保持链首。
+//   3. 每次修饰键按下时同步重装(Unhook + SetWindowsHookEx) —— 低层钩子按安装顺序
+//      的逆序调用,重装一次才能抢回链首;对同一个 hook proc 重复 SetWindowsHookEx
+//      不会改变链位置,所以必须先卸再装。
+#include <cstdio>
 
 namespace nova {
 namespace keyhook {
 namespace {
 
-// 钩子实例的代次:换手时新实例的代次更大,旧实例发现自己过期就立刻放行。
-std::atomic<unsigned long long> g_generation{0};
+#ifndef KEY_WOW64_64KEY
+#define KEY_WOW64_64KEY 0x0100
+#endif
+#ifndef KEY_WOW64_32KEY
+#define KEY_WOW64_32KEY 0x0200
+#endif
 
-// 当前有效的钩子句柄与它所属的代次。
-std::atomic<HHOOK> g_hook{nullptr};
-std::atomic<unsigned long long> g_hook_generation{0};
+constexpr DWORD kMsgInstall = WM_APP + 0x61;
+constexpr DWORD kMsgRearm = WM_APP + 0x62;
+constexpr DWORD kMsgUninstall = WM_APP + 0x63;
+constexpr DWORD kMsgQuit = WM_APP + 0x64;
+constexpr DWORD kMsgTick = WM_APP + 0x65;
 
-// 已经被吞掉、等待配对抬起的字母位图。
-std::atomic<unsigned> g_held_letters{0};
-
-ChordHandler g_chord_handler = nullptr;
-void* g_chord_context = nullptr;
 Snapshot g_state;
 
-// ---------------------------------------------------------------------------
-// 修饰键与按键的归类
-// ---------------------------------------------------------------------------
+// 钩子线程私有状态。
+HHOOK g_hook = nullptr;
+DWORD g_thread_id = 0;
+HANDLE g_thread = nullptr;
+HANDLE g_ready = nullptr;
+std::atomic<HWND> g_jump_window{nullptr};
 
-bool IsModifierVk(unsigned vk) {
-  switch (vk) {
-    case VK_CONTROL:
-    case VK_LCONTROL:
-    case VK_RCONTROL:
-    case VK_MENU:
-    case VK_LMENU:
-    case VK_RMENU:
-    case VK_SHIFT:
-    case VK_LSHIFT:
-    case VK_RSHIFT:
-    case VK_LWIN:
-    case VK_RWIN:
-      return true;
-    default:
-      return false;
-  }
-}
+// 钩子自己维护的修饰键状态:异步键状态(GetAsyncKeyState)在钩子回调**之后**才
+// 更新,刚按下的修饰键在那里还看不出来。
+std::atomic<unsigned> g_physical{0};
+// 被我们吞掉的修饰键边沿(抬起也要吞),以及它的 vk/extended,供 TSF 层补注入用。
+std::atomic<unsigned> g_owned_edges{0};
+std::atomic<unsigned> g_owned_edge_vk{0};
+std::atomic<unsigned> g_owned_edge_extended{0};
+// 被吞下(因此必须连抬起一起吞)的字母。
+std::atomic<unsigned> g_held_letters{0};
 
-// 这个 vk 属于哪一组修饰键(kCtrl / kAlt);Shift 与 Win 不参与定位组合。
-unsigned ModifierGroupOf(unsigned vk) {
+unsigned GroupOfVk(unsigned vk) {
   switch (vk) {
     case VK_CONTROL:
     case VK_LCONTROL:
@@ -72,66 +64,216 @@ unsigned ModifierGroupOf(unsigned vk) {
     case VK_LMENU:
     case VK_RMENU:
       return kAlt;
+    case VK_SHIFT:
+    case VK_LSHIFT:
+    case VK_RSHIFT:
+      return kShift;
+    case VK_LWIN:
+    case VK_RWIN:
+      return kWin;
     default:
       return kNone;
   }
 }
 
 bool IsRightAlt(unsigned vk, bool extended) {
-  if (vk == VK_RMENU)
-    return true;
-  // 有些宿主用 VK_MENU + extended 表示右 Alt。
-  return vk == VK_MENU && extended;
+  return vk == VK_RMENU || (vk == VK_MENU && extended);
 }
 
-// 读取当前的物理修饰键集合(与 WeaselTSF/KeyEventSink.cpp 的
-// _LetterJumpPhysicalModifiers() 语义保持一致:右 Alt + Ctrl 记为 AltGr)。
-unsigned PhysicalModifiers() {
-  unsigned modifiers = 0;
-  if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0)
-    modifiers |= kCtrl;
-  if ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0)
-    modifiers |= kAlt;
-  if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)
-    modifiers |= kShift;
-  if ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
-      (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0)
-    modifiers |= kWin;
-  const bool rightAlt = (GetAsyncKeyState(VK_RMENU) & 0x8000) != 0;
-  if (rightAlt && (modifiers & kCtrl) != 0)
-    modifiers |= kAltGr;
-  return modifiers;
+void TrackModifier(unsigned vk, bool extended, bool keyUp) {
+  const unsigned group = GroupOfVk(vk);
+  if (group == kNone)
+    return;
+  unsigned physical = g_physical.load(std::memory_order_relaxed);
+  if (keyUp) {
+    physical &= ~group;
+  } else {
+    physical |= group;
+    if (group == kAlt && IsRightAlt(vk, extended) && (physical & kCtrl) != 0)
+      physical |= kAltGr;
+  }
+  g_physical.store(physical, std::memory_order_relaxed);
 }
-
-// 这两个常量在部分 SDK/目标版本组合下不会自动暴露(取决于 _WIN32_WINNT),
-// 它们是稳定的 ABI 值,这里兜底定义,避免测试构建与 SDK 版本不一致时编译失败。
-#ifndef KEY_WOW64_64KEY
-#define KEY_WOW64_64KEY 0x0100
-#endif
-#ifndef KEY_WOW64_32KEY
-#define KEY_WOW64_32KEY 0x0200
-#endif
 
 // 开关:HKCU\Software\Nova\NovaLetterJumpPriority = 1 才启用。
 bool PriorityEnabled() {
   const DWORD views[2] = {KEY_WOW64_64KEY, KEY_WOW64_32KEY};
   for (int i = 0; i < 2; ++i) {
-    const DWORD view = views[i];
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Nova", 0,
-                      KEY_QUERY_VALUE | view, &key) != ERROR_SUCCESS)
+                      KEY_QUERY_VALUE | views[i], &key) != ERROR_SUCCESS)
       continue;
     DWORD value = 0;
     DWORD size = sizeof(value);
     DWORD type = 0;
-    const LSTATUS status2 =
+    const LSTATUS status =
         RegQueryValueExW(key, L"NovaLetterJumpPriority", nullptr, &type,
                          reinterpret_cast<LPBYTE>(&value), &size);
     RegCloseKey(key);
-    if (status2 == ERROR_SUCCESS && type == REG_DWORD && size == sizeof(value))
+    if (status == ERROR_SUCCESS && type == REG_DWORD && size == sizeof(value))
       return value == 1;
   }
   return false;
+}
+
+unsigned SeedPhysicalFromSystem() {
+  unsigned physical = 0;
+  if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0)
+    physical |= kCtrl;
+  if ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0)
+    physical |= kAlt;
+  if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)
+    physical |= kShift;
+  if ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
+      (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0)
+    physical |= kWin;
+  return physical;
+}
+
+LRESULT CALLBACK HookProc(int code, WPARAM wParam, LPARAM lParam) {
+  if (code < 0)
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+  const int message = static_cast<int>(wParam);
+  if (message != WM_KEYDOWN && message != WM_SYSKEYDOWN &&
+      message != WM_KEYUP && message != WM_SYSKEYUP)
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+
+  Event event;
+  event.vk = static_cast<unsigned>(LOWORD(lParam));
+  event.extended = (lParam & 0x01000000u) != 0;
+  event.keyUp = (lParam & 0x80000000u) != 0;
+  event.repeat = (lParam & 0x40000000u) != 0;
+  TrackModifier(event.vk, event.extended, event.keyUp);
+  event.physical = g_physical.load(std::memory_order_relaxed);
+
+  const unsigned held = g_held_letters.load(std::memory_order_relaxed);
+  const Decision decision = Decide(event, g_state, held);
+  if (!decision.swallow)
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+
+  if (decision.edge) {
+    // 修饰键边沿:吞掉它。对方看不到这个修饰键,就不会因为条件变化重装钩子,
+    // 我们就保持链首。抬起也要吞,否则应用会收到一个孤立的抬起。
+    if (!decision.release) {
+      g_owned_edges.fetch_or(decision.modifier, std::memory_order_relaxed);
+      g_owned_edge_vk.store(event.vk, std::memory_order_relaxed);
+      g_owned_edge_extended.store(event.extended ? 1u : 0u,
+                                  std::memory_order_relaxed);
+    } else {
+      g_owned_edges.fetch_and(~decision.modifier, std::memory_order_relaxed);
+    }
+    return 1;
+  }
+
+  if (decision.letter) {
+    const unsigned bit = 1u << static_cast<unsigned>(decision.index);
+    if (decision.release)
+      g_held_letters.fetch_and(~bit, std::memory_order_relaxed);
+    else
+      g_held_letters.fetch_or(bit, std::memory_order_relaxed);
+    if (decision.chord) {
+      // 跳转要在 UI 线程做(TSF 的上下文只能在 UI 线程操作)。
+      const HWND window = g_jump_window.load(std::memory_order_relaxed);
+      if (window != nullptr)
+        PostMessageW(window, kJumpMessage, static_cast<WPARAM>(decision.index),
+                     0);
+    }
+  }
+  return 1;  // 吞掉:应用与其它全局钩子都收不到
+}
+
+// ---------------------------------------------------------------------------
+// 钩子线程
+// ---------------------------------------------------------------------------
+
+void InstallOnHookThread() {
+  if (!PriorityEnabled())
+    return;
+  if (g_hook != nullptr)
+    return;
+  HMODULE module = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                          reinterpret_cast<LPCWSTR>(&HookProc), &module))
+    return;
+  HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, HookProc, module, 0);
+  if (hook == nullptr)
+    return;
+  g_hook = hook;
+}
+
+// 先卸再装:低层钩子按安装顺序的逆序调用,重装一次才能抢回链首;对同一个
+// hook proc 重复 SetWindowsHookEx 不会改变链位置。
+void RearmOnHookThread() {
+  if (!PriorityEnabled())
+    return;
+  if (g_hook != nullptr) {
+    UnhookWindowsHookEx(g_hook);
+    g_hook = nullptr;
+  }
+  g_held_letters.store(0, std::memory_order_relaxed);
+  InstallOnHookThread();
+}
+
+void UninstallOnHookThread() {
+  if (g_hook != nullptr) {
+    UnhookWindowsHookEx(g_hook);
+    g_hook = nullptr;
+  }
+  g_held_letters.store(0, std::memory_order_relaxed);
+  g_physical.store(SeedPhysicalFromSystem(), std::memory_order_relaxed);
+  g_owned_edges.store(0, std::memory_order_relaxed);
+}
+
+DWORD WINAPI HookThreadProc(LPVOID) {
+  // 建立消息队列后才能 PostThreadMessage。
+  MSG msg;
+  PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+  g_thread_id = GetCurrentThreadId();
+  if (g_ready != nullptr)
+    SetEvent(g_ready);
+  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    switch (msg.message) {
+      case kMsgInstall:
+        InstallOnHookThread();
+        break;
+      case kMsgRearm:
+        RearmOnHookThread();
+        break;
+      case kMsgUninstall:
+        UninstallOnHookThread();
+        break;
+      case kMsgTick:
+        // 兜底:对方(AHK)每 30 分钟 Reload 一次会重装自己的钩子,把链首抢回去;
+        // 我们定期重装就能一直领先。
+        if (g_state.armed.load(std::memory_order_relaxed))
+          RearmOnHookThread();
+        break;
+      case kMsgQuit:
+        UninstallOnHookThread();
+        return 0;
+      default:
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+        break;
+    }
+  }
+  UninstallOnHookThread();
+  return 0;
+}
+
+void PostToHookThread(DWORD message) {
+  if (g_thread_id != 0)
+    PostThreadMessage(g_thread_id, message, 0, 0);
+}
+
+// 定时重装:一个独立线程按周期给钩子线程发消息(不依赖窗口定时器)。
+DWORD WINAPI TickThreadProc(LPVOID) {
+  while (g_thread_id != 0) {
+    Sleep(100);
+    if (g_state.armed.load(std::memory_order_relaxed))
+      PostToHookThread(kMsgTick);
+  }
+  return 0;
 }
 
 }  // namespace
@@ -146,15 +288,37 @@ Decision Decide(const Event& event, const Snapshot& state, unsigned heldMask) {
     return decision;
 
   const unsigned configured = state.configured.load(std::memory_order_relaxed);
-
-  // 修饰键边沿**不由钩子处理**:武装状态下 TSF 层已经吞掉了配置修饰键的
-  // down/up(应用看不到 Alt,不会弹菜单栏)。钩子如果再吞抬起,TSF 层那边
-  // 「我吞了 down」的闩锁就会悬空,下一次按同一修饰键会被误判成同一次按下的
-  // 延续。这里一律放行,交给 TSF 层。
-  if (IsModifierVk(event.vk))
+  if (configured == 0)
     return decision;
 
-  // 字母键
+  const unsigned group = GroupOfVk(event.vk);
+  if (group != 0) {
+    // 修饰键边沿:吞掉「配置里的那个修饰键」的按下与抬起。
+    //   * 吞掉按下 → 对方(AHK)看不到这个修饰键,条件热键的条件不会变,也就不会
+    //     重装自己的钩子 → 我们保持链首;
+    //   * 吞掉抬起 → 应用不会收到孤立的抬起。
+    // 别的修饰键(Shift/Win/AltGr 等)一律放行。
+    if ((configured & group) == 0)
+      return decision;
+    if (event.physical != configured)
+      return decision;  // 修饰键必须精确等于配置值(多按 Shift/Win 一律放行)
+    const unsigned owned = OwnedEdgeMask().load(std::memory_order_relaxed);
+    if (event.keyUp) {
+      if ((owned & group) == 0)
+        return decision;  // 不是我们吞的那一次抬起 → 放行
+      decision.swallow = true;
+      decision.edge = true;
+      decision.release = true;
+      decision.modifier = group;
+      return decision;
+    }
+    decision.swallow = true;
+    decision.edge = true;
+    decision.release = false;
+    decision.modifier = group;
+    return decision;
+  }
+
   if (event.vk >= 'A' && event.vk <= 'Z') {
     const unsigned index = event.vk - 'A';
     const unsigned bit = 1u << index;
@@ -188,159 +352,52 @@ Decision Decide(const Event& event, const Snapshot& state, unsigned heldMask) {
 }
 
 // ---------------------------------------------------------------------------
-// 钩子
+// 生命周期
 // ---------------------------------------------------------------------------
 
-namespace {
-
-LRESULT CALLBACK HookProc(int code, WPARAM wParam, LPARAM lParam) {
-  if (code < 0)
-    return CallNextHookEx(nullptr, code, wParam, lParam);
-
-  // 已经过期(被换手取代)的实例:立刻放行,不参与任何处理。
-  const unsigned long long myGeneration = g_hook_generation.load(std::memory_order_relaxed);
-  if (myGeneration != g_generation.load(std::memory_order_relaxed))
-    return CallNextHookEx(nullptr, code, wParam, lParam);
-
-  const int message = static_cast<int>(wParam);
-  if (message != WM_KEYDOWN && message != WM_SYSKEYDOWN &&
-      message != WM_KEYUP && message != WM_SYSKEYUP)
-    return CallNextHookEx(nullptr, code, wParam, lParam);
-
-  Event event;
-  event.vk = static_cast<unsigned>(LOWORD(lParam));
-  event.extended = (lParam & 0x01000000u) != 0;
-  event.keyUp = (lParam & 0x80000000u) != 0;
-  event.repeat = (lParam & 0x40000000u) != 0;
-  event.physical = PhysicalModifiers();
-
-  const unsigned heldLetters = g_held_letters.load(std::memory_order_relaxed);
-  const Decision decision = Decide(event, g_state, heldLetters);
-
-  if (!decision.swallow) {
-    // 武装状态下带着修饰键却被放行:记下**具体原因**和当时的修饰键数值,
-    // 否则"钩子没接管"只能靠猜。
-    if (g_state.armed.load(std::memory_order_relaxed)) {
-      const unsigned configured = g_state.configured.load(std::memory_order_relaxed);
-      const unsigned scope = g_state.scope.load(std::memory_order_relaxed);
-      const char* reason = "other";
-      if (IsModifierVk(event.vk))
-        reason = "modifier_edge";
-      else if (event.vk == 0xE5)
-        reason = "process_key";  // TSF 已经接管这个键,钩子只能看到 VK_PROCESSKEY
-      else if (event.vk < 'A' || event.vk > 'Z')
-        reason = "not_letter";
-      else if (event.keyUp)
-        reason = "keyup_unheld";
-      else if (event.physical != configured)
-        reason = "physical_mismatch";
-      else if (scope == 0 &&
-               (g_state.candidateMask.load(std::memory_order_relaxed) &
-                (1u << (event.vk - 'A'))) == 0)
-        reason = "scope0_miss";
-      nova::trace::Hook(reason, event.vk >= 'A' && event.vk <= 'Z' ? "letter"
-                                                                  : "other",
-                        configured, event.physical);
-    }
-    return CallNextHookEx(nullptr, code, wParam, lParam);
-  }
-
-  if (decision.letter) {
-    const unsigned bit = 1u << static_cast<unsigned>(decision.index);
-    if (decision.release)
-      g_held_letters.fetch_and(~bit, std::memory_order_relaxed);
-    else
-      g_held_letters.fetch_or(bit, std::memory_order_relaxed);
-    if (!decision.release)
-      nova::trace::Hook(decision.chord ? "chord" : "swallow_no_target",
-                        "letter",
-                        g_state.configured.load(std::memory_order_relaxed),
-                        event.physical);
-    if (decision.chord && g_chord_handler != nullptr)
-      g_chord_handler(g_chord_context, decision.index, decision.modifier);
-  }
-
-  // 吞掉:不再传给后面的钩子,应用与其它全局钩子都收不到。
-  return 1;
+std::atomic<unsigned>& OwnedEdgeMask() {
+  return g_owned_edges;
 }
 
-}  // namespace
-
-void SetChordHandler(ChordHandler handler, void* context) {
-  g_chord_context = context;
-  g_chord_handler = handler;
+unsigned OwnedEdgeVk() {
+  return g_owned_edge_vk.load(std::memory_order_relaxed);
 }
 
-Snapshot& State() {
-  return g_state;
+bool OwnedEdgeExtended() {
+  return g_owned_edge_extended.load(std::memory_order_relaxed) != 0;
 }
 
-bool Install() {
-  if (!PriorityEnabled()) {
-    nova::trace::Decision("hook_install_skipped_disabled", false, false, false);
+bool Start() {
+  if (g_thread != nullptr)
+    return true;
+  g_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (g_ready == nullptr)
+    return false;
+  g_thread = CreateThread(nullptr, 0, HookThreadProc, nullptr, 0, nullptr);
+  if (g_thread == nullptr) {
+    CloseHandle(g_ready);
+    g_ready = nullptr;
     return false;
   }
-  if (g_hook.load(std::memory_order_relaxed) != nullptr)
-    return true;  // 已经装上了
-  const unsigned long long generation =
-      g_generation.fetch_add(1, std::memory_order_relaxed) + 1;
-  HMODULE module = nullptr;
-  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                          reinterpret_cast<LPCWSTR>(&HookProc), &module))
-    return false;
-  HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, HookProc, module, 0);
-  if (hook == nullptr) {
-    nova::trace::Decision("hook_install_failed", true, false, false);
-    return false;
-  }
-  g_hook_generation.store(generation, std::memory_order_relaxed);
-  g_hook.store(hook, std::memory_order_relaxed);
-  nova::trace::Decision("hook_install_ok", true, true, false);
+  WaitForSingleObject(g_ready, 5000);
+  HANDLE tick = CreateThread(nullptr, 0, TickThreadProc, nullptr, 0, nullptr);
+  if (tick != nullptr)
+    CloseHandle(tick);
   return true;
 }
 
-void Uninstall() {
-  HHOOK hook = g_hook.exchange(nullptr, std::memory_order_acq_rel);
-  if (hook != nullptr) {
-    UnhookWindowsHookEx(hook);
-    nova::trace::Decision("hook_uninstall", true, true, false);
+void Stop() {
+  if (g_thread == nullptr)
+    return;
+  PostToHookThread(kMsgQuit);
+  WaitForSingleObject(g_thread, 5000);
+  CloseHandle(g_thread);
+  g_thread = nullptr;
+  if (g_ready != nullptr) {
+    CloseHandle(g_ready);
+    g_ready = nullptr;
   }
-  g_held_letters.store(0, std::memory_order_relaxed);
-}
-
-void Rearm() {
-  if (!PriorityEnabled())
-    return;
-  if (g_hook.load(std::memory_order_relaxed) == nullptr)
-    return;
-  // 必须先卸再装:对**同一个 hook proc** 重复调用 SetWindowsHookEx 时,Windows
-  // 会复用已有的钩子条目,链位置不变 —— 那样"重新抢位"就是空操作,后装的全局
-  // 钩子(例如 AutoHotkey 每次 Reload 都重装)永远排在我们前面。现场日志正是这样:
-  // 我们装了、也 rearm 了,但被 AHK 热键占用的字母一个都没到我们面前。
-  // 代价是卸到装之间有一个微秒级空窗,期间按下的键不受我们影响。
-  const unsigned long long generation =
-      g_generation.fetch_add(1, std::memory_order_relaxed) + 1;
-  HMODULE module = nullptr;
-  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                          reinterpret_cast<LPCWSTR>(&HookProc), &module))
-    return;
-  const HHOOK old = g_hook.exchange(nullptr, std::memory_order_acq_rel);
-  if (old != nullptr)
-    UnhookWindowsHookEx(old);
-  HHOOK fresh = SetWindowsHookExW(WH_KEYBOARD_LL, HookProc, module, 0);
-  if (fresh == nullptr) {
-    nova::trace::Decision("hook_rearm_failed", true, false, false);
-    // 装不回去就恢复旧钩子,保持"在场"。
-    fresh = SetWindowsHookExW(WH_KEYBOARD_LL, HookProc, module, 0);
-    if (fresh != nullptr) {
-      g_hook_generation.store(generation, std::memory_order_relaxed);
-      g_hook.store(fresh, std::memory_order_relaxed);
-    }
-    return;
-  }
-  g_hook_generation.store(generation, std::memory_order_relaxed);
-  g_hook.store(fresh, std::memory_order_relaxed);
-  nova::trace::Decision("hook_rearm_ok", true, true, false);
+  g_thread_id = 0;
 }
 
 void UpdateArmed(bool armed, unsigned configuredModifier, unsigned scope,
@@ -349,29 +406,30 @@ void UpdateArmed(bool armed, unsigned configuredModifier, unsigned scope,
   g_state.scope.store(scope, std::memory_order_relaxed);
   g_state.candidateMask.store(candidateMask, std::memory_order_relaxed);
   g_state.armed.store(armed, std::memory_order_relaxed);
-  // 武装(候选框在)时装上钩子:现场日志显示组字会频繁中止,如果只在"按下修饰键"
-  // 时装,字母到达时钩子往往已经被拆掉了 —— 那样一个字母都吞不到。
-  // 修饰键按下时仍会 Rearm() 抢回链首,所以"在候选框期常驻 + 每次按下换手"最稳。
-  // 组字结束 / 失焦 → 立刻拆掉,系统上不留 Nova 的全局钩子。
-  if (armed)
-    Install();
-  else
-    Uninstall();
+  if (armed) {
+    if (g_thread == nullptr)
+      Start();
+    PostToHookThread(kMsgInstall);
+  } else {
+    PostToHookThread(kMsgUninstall);
+  }
 }
 
-void OnModifierPressed() {
-  if (!PriorityEnabled()) {
-    nova::trace::Decision("hook_trigger_skipped_disabled", false, false, false);
+void OnModifierPressed(unsigned modifierGroup) {
+  if (!PriorityEnabled())
     return;
-  }
-  nova::trace::Decision("hook_trigger", true, true, false);
-  if (g_hook.load(std::memory_order_relaxed) == nullptr) {
-    // 第一次:此刻装上的钩子就是最新安装的,天然排在更早的全局钩子之前。
-    Install();
+  if (g_thread == nullptr && !Start())
     return;
-  }
-  // 已经有:重新装一次抢回顺序(别的全局钩子可能刚刚重装过)。
-  Rearm();
+  // 刚按下的修饰键在异步键状态里还看不出来(钩子回调先于状态更新),这里补上。
+  if (modifierGroup != kNone)
+    g_physical.fetch_or(modifierGroup, std::memory_order_relaxed);
+  else
+    g_physical.store(SeedPhysicalFromSystem(), std::memory_order_relaxed);
+  PostToHookThread(kMsgRearm);
+}
+
+void SetJumpWindow(HWND hwnd) {
+  g_jump_window.store(hwnd, std::memory_order_relaxed);
 }
 
 }  // namespace keyhook

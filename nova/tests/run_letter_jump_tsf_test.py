@@ -29,7 +29,18 @@ struct NovaTraceAlwaysOffInstall {
 } nova_trace_always_off_install;
 // @POLICY@
 static unsigned configuredModifier=1, configuredScope=0, configuredMode=1;
-namespace nova { static unsigned letter_jump_scope(){return configuredScope;} static unsigned letter_jump_mode(){return configuredMode;} namespace keyhook { static void OnModifierPressed(){} } }
+namespace nova { static unsigned letter_jump_scope(){return configuredScope;} static unsigned letter_jump_mode(){return configuredMode;} namespace keyhook {
+  inline unsigned OwnedEdgeMask() { return 0; }
+  inline unsigned OwnedEdgeVk() { return 0; }
+  inline bool OwnedEdgeExtended() { return false; }
+  inline void OnModifierPressed(unsigned) {}
+  inline void UpdateArmed(bool, unsigned, unsigned, unsigned) {}
+  inline void SetJumpWindow(void*) {}
+  inline bool Start() { return true; }
+  inline void Stop() {}
+  constexpr unsigned kJumpMessage = 0x8000 + 0x51;
+}  // namespace keyhook
+}
 static unsigned LetterJumpConfiguredModifier(){return configuredModifier==0?0u:configuredModifier==1?1u:configuredModifier==2?2u:3u;}
 namespace weasel {
 struct KeyEvent { unsigned key, mask; KeyEvent(unsigned k,unsigned m):key(k),mask(m){} };
@@ -81,6 +92,7 @@ class WeaselTSF {
   };
   LetterJumpHookState _novaLetterJumpHookState;
   void _RefreshLetterJumpKeyHook(){}
+  void _NovaNoteHookOwnedEdge(){}
 };
 // @METHODS@
 static void check(bool v,const char* why){if(!v){std::fprintf(stderr,"FAIL: %s\n",why);std::exit(2);}}

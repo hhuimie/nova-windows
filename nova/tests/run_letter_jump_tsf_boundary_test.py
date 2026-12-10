@@ -91,7 +91,21 @@ static DWORD configuredMode=1;
 static BOOL FakeGetKeyboardState(PBYTE out) { if(!keyboardOk)return FALSE; std::memcpy(out,keyboard,256); return TRUE; }
 static bool IsKeyboardDisabled() { return disabled; }
 __POLICY__
-namespace nova { namespace keyhook { inline void OnModifierPressed() {} } inline DWORD letter_jump_modifier() { return configuredOption; } inline DWORD letter_jump_scope() { return configuredScope; } inline DWORD letter_jump_mode() { return configuredMode; } }
+namespace nova { namespace keyhook {
+  inline unsigned OwnedEdgeMask() { return 0; }
+  inline unsigned OwnedEdgeVk() { return 0; }
+  inline bool OwnedEdgeExtended() { return false; }
+  inline void OnModifierPressed(unsigned) {}
+  inline void UpdateArmed(bool, unsigned, unsigned, unsigned) {}
+  inline void SetJumpWindow(void*) {}
+  inline bool Start() { return true; }
+  inline void Stop() {}
+  constexpr unsigned kJumpMessage = 0x8000 + 0x51;
+}  // namespace keyhook
+inline DWORD letter_jump_modifier() { return configuredOption; }
+inline DWORD letter_jump_scope() { return configuredScope; }
+inline DWORD letter_jump_mode() { return configuredMode; }
+}  // namespace nova
 class WeaselTSF {
  public:
   TfClientId _tfClientId=7;
@@ -140,6 +154,7 @@ class WeaselTSF {
   };
   LetterJumpHookState _novaLetterJumpHookState;
   void _RefreshLetterJumpKeyHook(){}
+  void _NovaNoteHookOwnedEdge(){}
 };
 // 槽位编号与生产实现一致：vk 序号（Ctrl:0/1/2，Alt:3/4/5）× extended 位。
 static int edgeSlot(WPARAM vk,bool extended){

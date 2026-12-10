@@ -248,33 +248,65 @@ void WeaselTSF::_RefreshLetterJumpKeyHook() {
   if (state == _novaLetterJumpHookState)
     return;
   _novaLetterJumpHookState = state;
-  // 钩子状态变化记一笔:这是判断"钩子该不该在场"的唯一证据。
-  nova::trace::Decision(state.armed ? "hook_state_armed" : "hook_state_disarmed",
-                        state.armed, state.configured != 0,
-                        state.candidateMask != 0);
   nova::keyhook::UpdateArmed(state.armed, state.configured, state.scope,
                              state.candidateMask);
 }
 
-// 最高优先级模式:钩子吞掉了组合键之后,由这里驱动定位动作(与普通按键路径
-// 同一线程)。
-void WeaselTSF::_NovaLetterJumpChord(void* instance, int letterIndex,
-                                    unsigned modifierMask) {
-  (void)modifierMask;
-  WeaselTSF* self = static_cast<WeaselTSF*>(instance);
-  if (self == nullptr || letterIndex < 0 || letterIndex > 25)
+// 最高优先级模式:钩子吞掉了修饰键边沿时,把这条边沿登记给补注入状态机,
+// 这样"字母没命中"的路径会补一条完整的快捷键给应用。
+void WeaselTSF::_NovaNoteHookOwnedEdge() {
+  if (!nova::keyhook::OwnedEdgeMask().load(std::memory_order_relaxed))
     return;
-  com_ptr<ITfContext> context = self->_novaLetterJumpContext;
+  if (_novaReinject.OwnsAnyEdge())
+    return;
+  const unsigned vk = nova::keyhook::OwnedEdgeVk();
+  const bool extended = nova::keyhook::OwnedEdgeExtended();
+  int slot = -1;
+  switch (vk) {
+    case VK_CONTROL: slot = 0; break;
+    case VK_LCONTROL: slot = 1; break;
+    case VK_RCONTROL: slot = 2; break;
+    case VK_MENU: slot = 3; break;
+    case VK_LMENU: slot = 4; break;
+    case VK_RMENU: slot = 5; break;
+    default: break;
+  }
+  if (slot < 0)
+    return;
+  _novaReinject.NoteOwnedEdge(static_cast<std::size_t>(slot) * 2 +
+                                  (extended ? 1 : 0),
+                              vk, extended);
+}
+
+// 最高优先级模式:钩子的跳转请求经消息窗口回到 UI 线程。
+LRESULT CALLBACK WeaselTSF::_NovaLetterJumpWindowProc(HWND hwnd, UINT message,
+                                                    WPARAM wParam, LPARAM lParam) {
+  if (message == nova::keyhook::kJumpMessage) {
+    WeaselTSF* self = reinterpret_cast<WeaselTSF*>(
+        GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self != NULL)
+      self->_NovaLetterJumpChord(static_cast<int>(wParam));
+    return 0;
+  }
+  return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+// 最高优先级模式:钩子吞掉了字母之后,由 UI 线程执行跳转(与普通按键路径
+// 同一线程)。
+void WeaselTSF::_NovaLetterJumpChord(int letterIndex) {
+  if (letterIndex < 0 || letterIndex > 25)
+    return;
+  com_ptr<ITfContext> context = _novaLetterJumpContext;
   if (!context)
     return;
   const WPARAM key = static_cast<WPARAM>('A' + letterIndex);
   const LPARAM keyInfo =
       static_cast<LPARAM>(MapVirtualKeyW(key, MAPVK_VK_TO_VSC)) << 16;
-  self->_fTestKeyDownPending = FALSE;
-  self->_fTestKeyUpPending = FALSE;
+  _fTestKeyDownPending = FALSE;
+  _fTestKeyUpPending = FALSE;
   BOOL ignored = FALSE;
-  self->_ProcessKeyEvent(key, keyInfo, &ignored);
-  self->_UpdateComposition(context, true);
+  _ProcessKeyEvent(key, keyInfo, &ignored);
+  _UpdateComposition(context, true);
 }
 
 // Nova 武装状态：输入法侧有候选框且定位可用。
@@ -370,7 +402,7 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
     if (!keyUp && (lParam & 0x40000000u) == 0 &&
         (LetterJumpConfiguredModifier() & modifierGroup) != 0 &&
         _LetterJumpArmed())
-      nova::keyhook::OnModifierPressed();
+      nova::keyhook::OnModifierPressed(modifierGroup);
     bool& judged = _novaModifierEdgeJudged[slot];
     const char* bypassDecision =
         modifierGroup == nova::tsf::kAlt ? "alt_bypass" : "ctrl_bypass";
@@ -505,6 +537,10 @@ bool WeaselTSF::_RouteLetterJumpKey(ITfContext* pContext, WPARAM wParam,
     return false;
   }
   const unsigned letter = static_cast<unsigned>(wParam - 'A');
+  // 最高优先级模式:钩子可能已经吞掉了修饰键边沿(这样对方就看不到这个修饰键,
+  // 不会因为条件变化重装钩子)。这时"字母没命中"必须由 TSF 层补注入整条快捷键,
+  // 否则应用会收到一个裸字母。
+  _NovaNoteHookOwnedEdge();
   // 已被吞掉按下的「债务」多久算陈旧:同一次按下的两段在微秒级内到齐,
   // 而人类再按一次至少隔几十毫秒。
   static constexpr unsigned long long kStaleDebtMs = 100;

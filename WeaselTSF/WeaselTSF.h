@@ -265,8 +265,15 @@ class WeaselTSF : public ITfTextInputProcessorEx,
     }
   };
   void _RefreshLetterJumpKeyHook();
-  static void _NovaLetterJumpChord(void* context, int letterIndex,
-                                    unsigned modifierMask);
+  // 钩子吞掉字母后,钩子线程用自定义消息请 UI 线程执行跳转(TSF 上下文只能在
+  // UI 线程操作)。
+  void _NovaLetterJumpChord(int letterIndex);
+  static LRESULT CALLBACK _NovaLetterJumpWindowProc(HWND hwnd, UINT message,
+                                                    WPARAM wParam,
+                                                    LPARAM lParam);
+  HWND _novaLetterJumpWindow = nullptr;
+  // 钩子吞掉了修饰键边沿:TSF 层补注入整条快捷键时要知道。
+  void _NovaNoteHookOwnedEdge();
   LetterJumpHookState _novaLetterJumpHookState;
   // Nova 补注入状态机：被吞掉的修饰键边沿、等待抬起的物理键、合成事件队列。
   nova::tsf::LetterJumpReinject _novaReinject;

@@ -6,6 +6,7 @@
 #include <tlhelp32.h>
 #include "WeaselTSF.h"
 #include <NovaKeyHook.h>
+#include <NovaLetterJumpTSF.h>
 #include "CandidateList.h"
 #include "LanguageBar.h"
 #include "Compartment.h"
@@ -99,8 +100,8 @@ STDMETHODIMP WeaselTSF::Activate(ITfThreadMgr* pThreadMgr,
 
 STDMETHODIMP WeaselTSF::Deactivate() {
   // Nova 最高优先级模式:卸载低层钩子,系统上不留 Nova 的全局钩子。
-  nova::keyhook::SetChordHandler(nullptr, nullptr);
-  nova::keyhook::Uninstall();
+  nova::keyhook::SetJumpWindow(NULL);
+  nova::keyhook::Stop();
   _UninitPreservedKey();
   m_client.EndSession();
 
@@ -130,8 +131,24 @@ STDMETHODIMP WeaselTSF::ActivateEx(ITfThreadMgr* pThreadMgr,
                                    TfClientId tfClientId,
                                    DWORD dwFlags) {
   LoadWeaselLogLevelFromRegistry();
-  // Nova 最高优先级模式:注册组合键处理函数(低层钩子吞掉组合键后由它驱动定位)。
-  nova::keyhook::SetChordHandler(&WeaselTSF::_NovaLetterJumpChord, this);
+  // Nova 最高优先级模式:建一个只收消息的窗口(钩子线程用它请 UI 线程执行跳转),
+  // 并启动专用钩子线程。
+  if (_novaLetterJumpWindow == NULL) {
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc = &WeaselTSF::_NovaLetterJumpWindowProc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"NovaLetterJumpWindow";
+    RegisterClassExW(&wc);
+    _novaLetterJumpWindow = CreateWindowExW(
+        0, L"NovaLetterJumpWindow", L"NovaLetterJumpWindow", WS_POPUP, 0, 0, 0, 0,
+        HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    if (_novaLetterJumpWindow != NULL) {
+      SetWindowLongPtrW(_novaLetterJumpWindow, GWLP_USERDATA,
+                         reinterpret_cast<LONG_PTR>(this));
+      nova::keyhook::SetJumpWindow(_novaLetterJumpWindow);
+    }
+  }
+  nova::keyhook::Start();
   com_ptr<ITfDocumentMgr> pDocMgrFocus;
   _activateFlags = dwFlags;
 
