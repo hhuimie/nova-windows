@@ -226,6 +226,8 @@ LRESULT CALLBACK HookProc(int code, WPARAM wParam, LPARAM lParam) {
       const char* reason = "other";
       if (IsModifierVk(event.vk))
         reason = "modifier_edge";
+      else if (event.vk == 0xE5)
+        reason = "process_key";  // TSF 已经接管这个键,钩子只能看到 VK_PROCESSKEY
       else if (event.vk < 'A' || event.vk > 'Z')
         reason = "not_letter";
       else if (event.keyUp)
@@ -336,9 +338,13 @@ void UpdateArmed(bool armed, unsigned configuredModifier, unsigned scope,
   g_state.scope.store(scope, std::memory_order_relaxed);
   g_state.candidateMask.store(candidateMask, std::memory_order_relaxed);
   g_state.armed.store(armed, std::memory_order_relaxed);
-  // 组字结束 / 失焦 → 立刻拆掉钩子,系统上不留 Nova 的全局钩子。
-  // 装钩子不在这里:由 OnModifierPressed() 在真正按下修饰键时装(见头文件说明)。
-  if (!armed)
+  // 武装(候选框在)时装上钩子:现场日志显示组字会频繁中止,如果只在"按下修饰键"
+  // 时装,字母到达时钩子往往已经被拆掉了 —— 那样一个字母都吞不到。
+  // 修饰键按下时仍会 Rearm() 抢回链首,所以"在候选框期常驻 + 每次按下换手"最稳。
+  // 组字结束 / 失焦 → 立刻拆掉,系统上不留 Nova 的全局钩子。
+  if (armed)
+    Install();
+  else
     Uninstall();
 }
 
