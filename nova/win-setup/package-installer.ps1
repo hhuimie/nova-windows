@@ -7,8 +7,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-if ($Version -ne '1.0.5.15-locator' -or $ViVersion -ne '1.0.5.15') {
-    throw 'Expected the mainline locator acceptance version 1.0.5.15-locator / 1.0.5.15.'
+if ($Version -ne '1.0.5.16-locator' -or $ViVersion -ne '1.0.5.16') {
+    throw 'Expected the mainline locator acceptance version 1.0.5.16-locator / 1.0.5.16.'
 }
 if (!$env:NOVA_ROOT) { throw 'NOVA_ROOT is required' }
 $repo = (Resolve-Path "$PSScriptRoot/../..").Path

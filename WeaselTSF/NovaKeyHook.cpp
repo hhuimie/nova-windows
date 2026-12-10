@@ -313,22 +313,33 @@ void Rearm() {
     return;
   if (g_hook.load(std::memory_order_relaxed) == nullptr)
     return;
-  // 先装新的、再卸旧的:中间没有空窗期。旧实例靠 generation 过期自我失效。
+  // 必须先卸再装:对**同一个 hook proc** 重复调用 SetWindowsHookEx 时,Windows
+  // 会复用已有的钩子条目,链位置不变 —— 那样"重新抢位"就是空操作,后装的全局
+  // 钩子(例如 AutoHotkey 每次 Reload 都重装)永远排在我们前面。现场日志正是这样:
+  // 我们装了、也 rearm 了,但被 AHK 热键占用的字母一个都没到我们面前。
+  // 代价是卸到装之间有一个微秒级空窗,期间按下的键不受我们影响。
   const unsigned long long generation =
       g_generation.fetch_add(1, std::memory_order_relaxed) + 1;
   HMODULE module = nullptr;
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                           reinterpret_cast<LPCWSTR>(&HookProc), &module))
     return;
+  const HHOOK old = g_hook.exchange(nullptr, std::memory_order_acq_rel);
+  if (old != nullptr)
+    UnhookWindowsHookEx(old);
   HHOOK fresh = SetWindowsHookExW(WH_KEYBOARD_LL, HookProc, module, 0);
   if (fresh == nullptr) {
     nova::trace::Decision("hook_rearm_failed", true, false, false);
-    return;  // 装不上就保持旧钩子继续工作
+    // 装不回去就恢复旧钩子,保持"在场"。
+    fresh = SetWindowsHookExW(WH_KEYBOARD_LL, HookProc, module, 0);
+    if (fresh != nullptr) {
+      g_hook_generation.store(generation, std::memory_order_relaxed);
+      g_hook.store(fresh, std::memory_order_relaxed);
+    }
+    return;
   }
   g_hook_generation.store(generation, std::memory_order_relaxed);
-  const HHOOK old = g_hook.exchange(fresh, std::memory_order_acq_rel);
-  if (old != nullptr)
-    UnhookWindowsHookEx(old);
+  g_hook.store(fresh, std::memory_order_relaxed);
   nova::trace::Decision("hook_rearm_ok", true, true, false);
 }
 
