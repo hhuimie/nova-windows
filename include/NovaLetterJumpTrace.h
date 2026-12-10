@@ -279,6 +279,25 @@ inline void Decision(const char* decision, bool authorized, bool allowed,
   CountEventLocked(kCountDecision);
 }
 
+// 最高优先级钩子:记下"为什么放行"以及当时的修饰键数值。
+// 只记类别和掩码数字,不记字母/扫描码(与其它字段同一隐私约束)。
+inline void Hook(const char* reason, const char* keyclass, unsigned configured,
+                 unsigned physical) {
+  if (!Enabled())
+    return;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  std::string line;
+  AppendPrefix(line);
+  AppendField(line, "event", "hook");
+  AppendField(line, "decision", reason);
+  AppendField(line, "keyclass", keyclass);
+  AppendInt(line, "configured_mod", static_cast<long long>(configured));
+  AppendInt(line, "physical_mod", static_cast<long long>(physical));
+  WriteHeaderLocked();
+  WriteLineLocked(line);
+  CountEventLocked(kCountDecision);
+}
+
 // 派发：记派发归属和候选集合大小。
 inline void Dispatch(const char* phase, int setsize) {
   if (!Enabled())

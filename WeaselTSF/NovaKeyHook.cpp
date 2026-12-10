@@ -218,10 +218,28 @@ LRESULT CALLBACK HookProc(int code, WPARAM wParam, LPARAM lParam) {
   const Decision decision = Decide(event, g_state, heldLetters);
 
   if (!decision.swallow) {
-    // 武装状态下带着修饰键却被放行:这是"钩子在场但没接管"的唯一可见证据。
-    if (event.physical != 0 &&
-        g_state.armed.load(std::memory_order_relaxed))
-      nova::trace::Decision("hook_pass", true, false, false);
+    // 武装状态下带着修饰键却被放行:记下**具体原因**和当时的修饰键数值,
+    // 否则"钩子没接管"只能靠猜。
+    if (g_state.armed.load(std::memory_order_relaxed)) {
+      const unsigned configured = g_state.configured.load(std::memory_order_relaxed);
+      const unsigned scope = g_state.scope.load(std::memory_order_relaxed);
+      const char* reason = "other";
+      if (IsModifierVk(event.vk))
+        reason = "modifier_edge";
+      else if (event.vk < 'A' || event.vk > 'Z')
+        reason = "not_letter";
+      else if (event.keyUp)
+        reason = "keyup_unheld";
+      else if (event.physical != configured)
+        reason = "physical_mismatch";
+      else if (scope == 0 &&
+               (g_state.candidateMask.load(std::memory_order_relaxed) &
+                (1u << (event.vk - 'A'))) == 0)
+        reason = "scope0_miss";
+      nova::trace::Hook(reason, event.vk >= 'A' && event.vk <= 'Z' ? "letter"
+                                                                  : "other",
+                        configured, event.physical);
+    }
     return CallNextHookEx(nullptr, code, wParam, lParam);
   }
 
@@ -232,8 +250,10 @@ LRESULT CALLBACK HookProc(int code, WPARAM wParam, LPARAM lParam) {
     else
       g_held_letters.fetch_or(bit, std::memory_order_relaxed);
     if (!decision.release)
-      nova::trace::Decision(decision.chord ? "hook_chord" : "hook_swallow_no_target",
-                            true, decision.chord, true);
+      nova::trace::Hook(decision.chord ? "chord" : "swallow_no_target",
+                        "letter",
+                        g_state.configured.load(std::memory_order_relaxed),
+                        event.physical);
     if (decision.chord && g_chord_handler != nullptr)
       g_chord_handler(g_chord_context, decision.index, decision.modifier);
   }
